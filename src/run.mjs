@@ -1,0 +1,783 @@
+// hazbox run: run a command where only the current project is visible.
+// Linux, via bubblewrap.
+//
+// Hidden: the real home, all of /run (ssh-agent, D-Bus system and session
+// buses, docker, snapd, CUPS and every other daemon socket), /tmp, /var/tmp,
+// /dev/shm, other processes, and every env var not on a short allowlist.
+// Mounted back: the project (read-write), its .git (read-only unless
+// --git-write), toolchains (read-only), DNS config.
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import crypto from 'node:crypto'
+import { spawn, spawnSync } from 'node:child_process'
+import { seccompFilter } from './seccomp.mjs'
+
+// Agents' own instructions and skills, mounted read-only when the command
+// is that agent, so it behaves as it does outside. Never their logins,
+// settings (hooks) or MCP config.
+const AGENT_FILES = {
+  claude: ['.claude/CLAUDE.md', '.claude/skills', '.claude/agents', '.claude/commands', '.codex/AGENTS.md'],
+  codex: ['.codex/AGENTS.md', '.codex/prompts', '.codex/skills'],
+}
+const ENV_ALLOW = ['USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'COLORTERM', 'NO_COLOR', 'FORCE_COLOR', 'TZ', 'NODE_ENV', 'CI', 'EDITOR']
+// Toolchains that live in $HOME. Read-only, so code inside can't replace a
+// CLI you later run outside. Only these dirs, never their parents
+// (~/.cargo also holds credentials.toml).
+const TOOL_DIRS = ['.local/bin', '.local/share/fnm', '.nvm/versions', '.volta', '.local/share/pnpm', '.bun/bin', '.deno/bin',
+  '.pyenv', '.local/share/uv/python', '.local/share/uv/tools', '.local/share/claude/versions', '.local/share/fastshim', '.cargo/bin', '.rustup', 'go/bin', '.local/go', '.sdkman/candidates']
+// Never treat these as a project: mounting them read-write would hand the
+// box the secrets they hold.
+const HOME_DENY = ['.ssh', '.gnupg', '.aws', '.azure', '.config', '.kube', '.docker', '.npm', '.cargo', '.codex', '.claude',
+  '.local', '.password-store', '.mozilla', '.pki', '.var', '.cache']
+const SYSTEM_DENY = ['/etc', '/usr', '/bin', '/sbin', '/lib', '/lib32', '/lib64', '/boot', '/proc', '/sys', '/dev', '/run', '/var', '/root', '/snap']
+const MARKERS = ['package.json', 'Cargo.toml', 'pyproject.toml', 'go.mod', 'deno.json', 'deno.jsonc', 'requirements.txt',
+  'Gemfile', 'composer.json', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'CMakeLists.txt', 'Makefile', 'flake.nix']
+
+export class HazboxError extends Error {}
+
+function git(args, cwd) {
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8' })
+  return r.status === 0 ? r.stdout.trim() : ''
+}
+
+function within(p, dir) { return p === dir || p.startsWith(dir + path.sep) }
+function exists(p) { try { fs.lstatSync(p); return true } catch { return false } }
+function readTrim(p) { try { return fs.readFileSync(p, 'utf8').trim() } catch { return '' } }
+function real(p) { try { return fs.realpathSync(p) } catch { return '' } }
+function isEmptyDir(p) { try { return fs.readdirSync(p).length === 0 } catch { return false } }
+
+// hazbox's own state, outside anything the box can write. Not
+// XDG_DATA_HOME: an env var could put it inside a project, where code in
+// the box could swap the box home for a link to the real one.
+export function dataDir() { return path.join(os.homedir(), '.local/share/hazbox') }
+export function stateDir(project) {
+  return path.join(dataDir(), 'projects', crypto.createHash('sha256').update(project).digest('hex').slice(0, 16))
+}
+// mkdir -p, then refuse anything that isn't a plain directory: hazbox
+// mounts these, so a symlink would mount wherever it points.
+// Private to you (0700): other users on the machine mustn't plant files in
+// a box home or replace the git wrapper.
+function ownDir(p) {
+  fs.mkdirSync(p, { recursive: true, mode: 0o700 })
+  const st = fs.lstatSync(p)
+  if (!st.isDirectory()) throw new HazboxError(`${p} is not a plain directory. Refusing to mount it.`)
+  if (st.mode & 0o077) fs.chmodSync(p, 0o700)
+  return p
+}
+
+// The project is the nearest folder above cwd (below home) that holds a .git,
+// else the nearest one with a project file. Without either, the caller must
+// say --here. This deliberately doesn't ask git: its answer follows
+// core.worktree, which code in an earlier run could have written.
+export function findProject(cwd, HOME, here = false) {
+  cwd = fs.realpathSync(cwd)
+  const home = fs.realpathSync(HOME)
+  let project = '', marker = ''
+  for (let d = cwd; d !== home && d !== '/'; d = path.dirname(d)) {
+    if (exists(path.join(d, '.git'))) { project = d; break }
+    if (!marker && MARKERS.some(m => exists(path.join(d, m)))) marker = d
+  }
+  project ||= marker
+  // An empty folder has nothing to expose, so it can be the project as is
+  // (scaffolders like create-vite start in one).
+  if (!project && (here || isEmptyDir(cwd))) project = cwd
+  if (!project) {
+    throw new HazboxError(`${cwd} doesn't look like a project (no git repo or project file such as package.json). Run from a project, or pass --here to use this folder.`)
+  }
+  if (['/tmp', '/var/tmp', '/dev/shm'].includes(project)) throw new HazboxError(`refusing to expose ${project}: it's shared by every program on this machine. Make a folder inside it.`)
+  // Where drives get mounted: a drive plugged in later would land inside.
+  if (['/mnt', '/media', path.join('/media', os.userInfo().username)].includes(project)) throw new HazboxError(`refusing to expose ${project}: drives get mounted there. Use a folder on the drive instead.`)
+  if (project === '/' || within(home, project)) throw new HazboxError(`refusing to expose ${project}: it contains your home directory`)
+  for (const d of HOME_DENY) {
+    const p = path.join(home, d)
+    if (within(project, p) || within(p, project)) throw new HazboxError(`refusing to expose ${project}: ~/${d} holds credentials or app data`)
+  }
+  for (const d of SYSTEM_DENY) if (within(project, d) && !within(project, '/var/tmp')) throw new HazboxError(`refusing to expose system directory ${project}`)
+  return project
+}
+
+// layers: where this run's cache overlay layers go. Normally the project's
+// own, kept between runs; a throwaway dir while another run of the same
+// project holds them (overlayfs doesn't allow two mounts on one upper).
+export function buildArgs({ cwd = process.cwd(), offline = false, extraEnv = [], env = process.env, here = false, gitWrite = false, overlay = false, layers, pasta = false, agent = '' } = {}) {
+  if (process.platform !== 'linux') throw new HazboxError('hazbox run supports Linux today; macOS support is in progress. Nothing was run.')
+  const HOME = os.homedir()
+  const project = findProject(cwd, HOME, here)
+
+  // Per-project home and /tmp, kept between runs so caches stay warm (Node's
+  // compile cache lives in /tmp). Per project, so one project can't plant
+  // files another project's runs will load.
+  const data = real(ownDir(dataDir()))
+  if (within(data, project) || within(project, data)) throw new HazboxError(`refusing to run: hazbox keeps its state in ${data}, which overlaps the project ${project}`)
+  const state = ownDir(stateDir(project))
+  const fakeHome = ownDir(path.join(state, 'home'))
+  const fakeTmp = ownDir(path.join(state, 'tmp'))
+  const emptyFile = path.join(state, 'empty')
+  if (!exists(emptyFile)) fs.writeFileSync(emptyFile, '')
+  plain(emptyFile, 'file')
+  // So `hazbox prune` knows which project this state belongs to.
+  if (readTrim(path.join(state, 'project')) !== project) fs.writeFileSync(path.join(state, 'project'), project)
+  layers ??= state
+
+  const a = [
+    '--ro-bind', '/', '/',
+    '--dev', '/dev',
+    '--proc', '/proc',
+    // Names of the keys in your session keyring (contents are blocked by
+    // the seccomp filter).
+    '--ro-bind', emptyFile, '/proc/keys', '--ro-bind', emptyFile, '/proc/key-users',
+    // Every daemon socket on the machine lives under /run (or /var/run,
+    // which points there). A read-only mount doesn't stop connect(), so
+    // replace the whole tree and put back only what name lookups need.
+    '--tmpfs', '/run',
+    '--bind', fakeTmp, '/tmp',
+    '--tmpfs', '/var/tmp',
+    '--tmpfs', '/home',
+    // Mounted drives (USB sticks, other disks).
+    ...['/media', '/mnt'].filter(d => fs.existsSync(d)).flatMap(d => ['--tmpfs', d]),
+    '--bind', fakeHome, HOME,
+  ]
+  for (const f of ['/etc/resolv.conf', '/etc/hosts', '/etc/nsswitch.conf']) {
+    try {
+      const real = fs.realpathSync(f)
+      // In pasta's network, your loopback resolver (often 127.0.0.53) isn't
+      // reachable; `pasta` is the list of nameservers to use instead.
+      if (pasta && f === '/etc/resolv.conf') {
+        const own = path.join(state, 'resolv.conf')
+        const keep = readTrim(real).split('\n').filter(l => /^\s*(search|domain|options)\b/.test(l))
+        fs.writeFileSync(own, [...pasta.map(a => `nameserver ${a}`), ...keep, ''].join('\n'))
+        a.push('--ro-bind', own, real)
+      } else if (within(real, '/run')) a.push('--ro-bind', real, real)
+    } catch {}
+  }
+  // Normally root-only; hide them in case the host's permissions are wrong.
+  for (const f of ['/etc/shadow', '/etc/gshadow', '/etc/shadow-', '/etc/gshadow-']) if (fs.existsSync(f)) a.push('--ro-bind', '/dev/null', f)
+
+  const nodeRoot = path.dirname(path.dirname(process.execPath))
+  if (within(nodeRoot, '/home') || within(nodeRoot, '/tmp') || within(nodeRoot, '/run') || within(nodeRoot, '/var/tmp')) a.push('--ro-bind', nodeRoot, nodeRoot)
+  const bins = [path.dirname(process.execPath)]
+  for (const d of TOOL_DIRS) {
+    const p = path.join(HOME, d)
+    if (fs.existsSync(p)) a.push('--ro-bind', p, p)
+  }
+  // Package caches: the box reads your warm cache through an overlay, and
+  // its writes go to a per-project layer, so nothing it writes reaches your
+  // cache or another project. Needs bwrap 0.10+.
+  const cache = (dir, name) => {
+    ownDir(layers)
+    const upper = ownDir(path.join(ownDir(path.join(layers, name)), 'upper'))
+    const work = ownDir(path.join(layers, name, 'work'))
+    a.push('--overlay-src', dir, '--overlay', upper, work, dir)
+  }
+  const npmCache = path.join(HOME, '.npm/_cacache')
+  if (overlay && fs.existsSync(npmCache)) cache(npmCache, 'npm-cache')
+  // pnpm keeps its store inside its (read-only) home, so it always needs a
+  // writable store there: an overlay on yours, else an empty one per project.
+  const pnpmStore = path.join(HOME, '.local/share/pnpm/store')
+  if (fs.existsSync(path.dirname(pnpmStore))) {
+    fs.mkdirSync(pnpmStore, { recursive: true })
+    if (overlay) cache(pnpmStore, 'pnpm-cache')
+    else {
+      const own = ownDir(path.join(state, 'pnpm-store'))
+      a.push('--bind', own, pnpmStore)
+    }
+  }
+  // Keep PATH entries that are visible inside: system dirs and the toolchain
+  // dirs above. Drop per-shell dirs under /run and anything else in $HOME.
+  for (const p of (env.PATH || '').split(':')) {
+    if (!p || bins.includes(p)) continue
+    const tool = TOOL_DIRS.some(d => within(p, path.join(HOME, d)))
+    if (!tool && (within(p, HOME) || within(p, '/run') || within(p, '/tmp') || within(p, '/var/tmp'))) continue
+    bins.push(p)
+  }
+  for (const p of ['/usr/local/bin', '/usr/bin', '/bin']) if (!bins.includes(p)) bins.push(p)
+
+  for (const f of AGENT_FILES[agent] ?? []) {
+    const p = path.join(HOME, f)
+    if (fs.existsSync(p)) a.push('--ro-bind', p, p)
+  }
+
+  // Pins: for each mount whose source sits where another box could swap it
+  // for a symlink (the project, its git dirs), the device and inode hazbox
+  // checked. The box compares them after mounting, before the command runs.
+  const pins = []
+  // lstat, not stat: a pin must be the folder or file itself. If it was
+  // swapped for a symlink since hazbox checked it, refuse.
+  const pin = p => {
+    const st = fs.lstatSync(p)
+    if (st.isSymbolicLink()) throw new HazboxError(`${p} became a symlink while the box was being set up. Something may be tampering with it; nothing was run.`)
+    pins.push(mountinfoEscape(p), mountinfoEscape(mountRoot(p)), `${st.dev}:${st.ino}`)
+  }
+  a.push('--bind', project, project)
+  pin(project)
+  const gm = gitMounts(project, gitWrite, pin)
+  a.push(...gm)
+  // git refuses to write a read-only .git with a bare "Read-only file
+  // system". A wrapper says why and what to do, which agents need most.
+  const realGit = !gitWrite && gm.length && findGit(bins, project)
+  if (realGit) {
+    const dir = ownDir(path.join(state, 'bin'))
+    fs.writeFileSync(path.join(dir, 'git'), `#!/bin/sh
+${JSON.stringify(realGit)} "$@"; s=$?
+if [ $s -ne 0 ]; then for a in "$@"; do case "$a" in
+  add|commit|checkout|switch|restore|stash|merge|rebase|reset|pull|fetch|cherry-pick|revert|tag|branch|am|apply|rm|mv|clean|gc|prune|worktree|submodule)
+    echo "hazbox: .git is read-only in the box, so git can't change it. To let commands inside commit, run: hazbox --git-write <command>" >&2; break;;
+esac; done; fi
+exit $s
+`, { mode: 0o755 })
+    a.push('--ro-bind', dir, '/run/hazbox/bin')
+    bins.unshift('/run/hazbox/bin')
+  }
+
+  a.push('--chdir', fs.realpathSync(cwd), '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--die-with-parent')
+  // The box's environment goes to bwrap as its environment, not as
+  // --setenv arguments: a process's arguments are readable by every user
+  // on the machine, its environment only by you.
+  const boxEnv = { HOME, PATH: bins.join(':'), HAZBOX: '1' }
+  for (const k of [...ENV_ALLOW, ...extraEnv]) if (env[k] != null) boxEnv[k] = env[k]
+  // A fresh box home has no npm state, so npm would announce updates on
+  // every first run.
+  if (!extraEnv.includes('NPM_CONFIG_UPDATE_NOTIFIER')) boxEnv.NPM_CONFIG_UPDATE_NOTIFIER = 'false'
+  // Commits made inside keep your identity without exposing ~/.gitconfig
+  // (which can hold credential helpers and include other files).
+  const name = git(['config', 'user.name'], project)
+  const email = git(['config', 'user.email'], project)
+  if (name) Object.assign(boxEnv, { GIT_AUTHOR_NAME: name, GIT_COMMITTER_NAME: name })
+  if (email) Object.assign(boxEnv, { GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_EMAIL: email })
+  if (offline) a.push('--unshare-net')
+  // Inside pasta's namespace we're root; map back to your own uid and gid.
+  else if (pasta) a.push('--unshare-user', '--uid', String(process.getuid()), '--gid', String(process.getgid()))
+  // bwrap creates missing mount points, following symlinks on the way
+  // (CVE-2026-87766, fixed in bwrap 0.12; some distro builds don't carry the
+  // fix). Mount points under the box home or /tmp sit in folders the box
+  // writes, so a symlink planted there could make bwrap create files on the
+  // host. Remove any symlink on the way to a mount point first.
+  for (const dest of mountDests(a)) {
+    for (const [inside, host] of [[HOME, fakeHome], ['/tmp', fakeTmp]]) {
+      if (dest === inside || !within(dest, inside)) continue
+      let cur = host
+      for (const part of path.relative(inside, dest).split(path.sep)) {
+        cur = path.join(cur, part)
+        let st
+        try { st = fs.lstatSync(cur) } catch { break }
+        if (st.isSymbolicLink()) { fs.rmSync(cur); break }
+      }
+    }
+  }
+  return { args: a, project, state, env: boxEnv, pins }
+}
+
+// Host git later runs whatever .git tells it to: hooks, core.fsmonitor and
+// other config commands, or a whole other git dir through `commondir`. So by
+// default every git dir the project uses is read-only inside the box, and
+// `.git` is a mount point, which also stops it being renamed and replaced.
+// git status, diff and log still work; commits need --git-write.
+// How /proc/self/mountinfo shows a path: space, tab, newline and backslash
+// as octal escapes.
+function mountinfoEscape(p) { return p.replace(/[ \t\n\\]/g, c => '\\' + c.charCodeAt(0).toString(8).padStart(3, '0')) }
+// The path of p inside its filesystem, as a bind mount of p shows it in
+// mountinfo's "root" field: the root of the host mount p is on, plus the
+// rest of p.
+function mountRoot(p) {
+  let best = null
+  for (const line of readTrim('/proc/self/mountinfo').split('\n')) {
+    const f = line.split(' ')
+    const mp = f[4]?.replace(/\\([0-7]{3})/g, (_, o) => String.fromCharCode(parseInt(o, 8)))
+    const root = f[3]?.replace(/\\([0-7]{3})/g, (_, o) => String.fromCharCode(parseInt(o, 8)))
+    if (mp && within(p, mp) && (!best || mp.length >= best.mp.length)) best = { mp, root }
+  }
+  if (!best) return p
+  return path.posix.join(best.root, path.relative(best.mp, p))
+}
+
+// Where bwrap will mount something, from its arguments.
+function mountDests(a) {
+  const out = []
+  for (let i = 0; i < a.length; i++) {
+    if (['--bind', '--ro-bind', '--dev-bind'].includes(a[i])) out.push(a[i + 2])
+    else if (['--tmpfs', '--dev', '--proc'].includes(a[i])) out.push(a[i + 1])
+    else if (a[i] === '--overlay') out.push(a[i + 3])
+  }
+  return out
+}
+
+// Mounts for the project's git dirs. Every mount here gets a pin: its
+// device and inode, which the box checks before the command runs (see run).
+function gitMounts(project, gitWrite, pin) {
+  const m = []
+  const found = gitDirs(project)
+  if (!found) return m
+  const { dotgit, dirs } = found
+  const bind = (flag, p) => { m.push(flag, p, p); pin(p) }
+  if (!gitWrite) {
+    bind('--ro-bind', dotgit)
+    for (const g of dirs) if (!within(g, project)) bind('--ro-bind', g)
+    return m
+  }
+  // --git-write: git dirs are writable, but stay mount points (no rename),
+  // and what git runs or reads as settings stays read-only: hooks, config,
+  // config.worktree, and the git dirs of submodules and of other
+  // worktrees. Everything mounted here sits in a folder an earlier run
+  // could write, so a symlink is refused: a planted `.git/hooks -> ~` would
+  // otherwise mount your real home into the box.
+  bind(fs.lstatSync(dotgit).isDirectory() ? '--bind' : '--ro-bind', dotgit)
+  // A worktree's own git dir sits inside the main repo's worktrees/ folder:
+  // mount the main repo first, then the worktree's own dir on top of it.
+  const ordered = [...dirs].sort((x, y) => x.length - y.length)
+  for (const g of ordered) {
+    if (!within(g, project)) bind('--bind', g)
+    const hooks = path.join(g, 'hooks')
+    if (!exists(hooks) && !exists(path.join(g, 'commondir'))) fs.mkdirSync(hooks)
+    if (exists(hooks)) bind('--ro-bind', plain(hooks, 'dir'))
+    const config = path.join(g, 'config')
+    if (exists(config)) bind('--ro-bind', plain(config, 'file'))
+    // git reads config.worktree when extensions.worktreeConfig is on; an
+    // empty one pinned read-only keeps the box from writing one.
+    const wtConfig = path.join(g, 'config.worktree')
+    if (!exists(wtConfig)) fs.writeFileSync(wtConfig, '', { flag: 'wx' })
+    bind('--ro-bind', plain(wtConfig, 'file'))
+    // Submodules' git dirs and other worktrees' git dirs stay read-only.
+    // To commit inside one, run hazbox from it.
+    for (const sub of ['modules', 'worktrees']) {
+      const d = path.join(g, sub)
+      if (exists(d)) bind('--ro-bind', plain(d, 'dir'))
+    }
+    const own = ordered.find(x => x !== g && within(x, path.join(g, 'worktrees')))
+    if (own) bind('--bind', own)
+  }
+  return m
+}
+// A real file or folder at p, not a symlink, and not reached through one.
+function plain(p, kind) {
+  const st = fs.lstatSync(p)
+  const ok = kind === 'dir' ? st.isDirectory() : st.isFile()
+  if (!ok || real(p) !== path.resolve(p)) throw new HazboxError(`${p} should be a plain ${kind === 'dir' ? 'folder' : 'file'} but isn't (a symlink?). Something in the project may have planted it; check it, then rerun.`)
+  return p
+}
+
+// The git dirs the project uses, read from the files rather than from git,
+// and checked: a `.git` file written by an earlier run could point at any
+// other repo on the machine.
+function gitDirs(project) {
+  const dotgit = path.join(project, '.git')
+  let st
+  try { st = fs.lstatSync(dotgit) } catch { return null }
+  if (st.isDirectory()) {
+    if (exists(path.join(dotgit, 'commondir'))) throw new HazboxError(`${dotgit}/commondir exists. git only puts that file in worktree dirs, and it can send git to another repo's config. Check it and remove it, then rerun.`)
+    return { dotgit, dirs: [dotgit] }
+  }
+  if (!st.isFile()) throw new HazboxError(`${dotgit} is a symlink; refusing to guess where it leads.`)
+  const ptr = readTrim(dotgit).match(/^gitdir: (.+)$/)?.[1]
+  const gd = ptr && real(path.resolve(project, ptr))
+  if (!gd) throw new HazboxError(`${dotgit} doesn't point at a git dir.`)
+  // A worktree: its git dir names this .git file as its own, and sits in the
+  // worktrees/ folder of the repo it names as common.
+  const back = readTrim(path.join(gd, 'gitdir'))
+  if (back && real(path.resolve(gd, back)) === real(dotgit)) {
+    const common = real(path.resolve(gd, readTrim(path.join(gd, 'commondir')) || '..'))
+    if (common && within(gd, path.join(common, 'worktrees'))) return { dotgit, dirs: [gd, common] }
+  }
+  // A submodule: its git dir sits inside the .git/modules of a folder
+  // above, and its own config (which git writes when it adds the
+  // submodule) names this project as its worktree. A .git file planted by
+  // an earlier run can point anywhere, but can't change that config.
+  const wt = spawnSync('git', ['config', '--file', path.join(gd, 'config'), 'core.worktree'], { encoding: 'utf8' }).stdout.trim()
+  const ownsProject = wt && real(path.resolve(gd, wt)) === real(project)
+  for (let d = path.dirname(project); d !== '/'; d = path.dirname(d)) {
+    const modules = path.join(real(d), '.git', 'modules')
+    if (gd !== modules && within(gd, modules) && ownsProject) return { dotgit, dirs: [gd] }
+  }
+  throw new HazboxError(`${dotgit} points at ${gd}, which isn't a worktree or submodule of this project. Refusing.`)
+}
+
+// The git the box would run anyway, from the PATH entries the box keeps
+// (system dirs and read-only toolchains), never one the box can replace.
+function findGit(bins, project) {
+  for (const d of bins) {
+    const g = path.join(d, 'git')
+    if (path.isAbsolute(d) && !within(d, project) && !d.startsWith('/run/') && /^[\w/.+-]+$/.test(g) && fs.existsSync(g)) return g
+  }
+  return null
+}
+function findBin(name, dirs = ['/usr/bin', '/usr/local/bin', '/bin']) {
+  for (const d of dirs) if (fs.existsSync(`${d}/${name}`)) return `${d}/${name}`
+  return null
+}
+const findBwrap = () => findBin('bwrap')
+
+// The box's own network, from pasta (the passt package): the internet works,
+// but nothing listening on your localhost is reachable, abstract unix
+// sockets are separate, and ports the box listens on (dev servers) are
+// forwarded to your localhost. IPv4 only: with IPv6 too, a browser's try on
+// ::1 reaches pasta and gets dropped instead of falling back to 127.0.0.1.
+const PASTA_DNS = '169.254.1.1'
+// Older pasta (Ubuntu 24.04 ships one from 2024-02) lacks --dns-host and
+// --host-lo-to-ns-lo; use them only where they exist.
+function pastaFeatures(bin) {
+  const h = spawnSync(bin, ['--help'], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } })
+  const text = `${h.stdout}${h.stderr}`
+  return { dnsHost: text.includes('--dns-host'), hostLo: text.includes('--host-lo-to-ns-lo') }
+}
+const nameservers = file => [...readTrim(file).matchAll(/^\s*nameserver\s+(\d+\.\d+\.\d+\.\d+)\s*$/gm)].map(m => m[1])
+// DNS inside pasta's network. With --dns-host, queries to PASTA_DNS go to
+// your own resolver (often systemd-resolved on 127.0.0.53), which keeps
+// per-network DNS working. Without it, the box asks your upstream servers
+// directly, since nothing on your loopback is reachable from the box.
+function boxNameservers(feat) {
+  if (feat.dnsHost) return [PASTA_DNS]
+  const direct = nameservers('/etc/resolv.conf').filter(a => !a.startsWith('127.'))
+  return direct.length ? direct : nameservers('/run/systemd/resolve/resolv.conf').filter(a => !a.startsWith('127.'))
+}
+function pastaArgs(feat, localPorts = [], forward = 'auto') {
+  const dns = nameservers('/etc/resolv.conf')[0]
+  return ['-4', '--config-net', '--quiet', '-t', forward, '-u', 'none', '-T', localPorts.length ? localPorts.join(',') : 'none', '-U', 'none',
+    '--no-map-gw', ...(feat.hostLo ? ['--host-lo-to-ns-lo'] : []),
+    // Without --dns-host, naming the upstream server also stops pasta
+    // printing "Couldn't get any nameserver address" on every run.
+    ...(feat.dnsHost ? ['--dns-forward', PASTA_DNS, ...(dns ? ['--dns-host', dns] : [])] : boxNameservers(feat).slice(0, 1).flatMap(a => ['-D', a]))]
+}
+// Services bound to all interfaces would still answer on this machine's
+// other addresses, and containers on its bridges at theirs. Inside pasta's
+// namespace, before the box starts, those get routed nowhere: every local
+// address, including interfaces that are down, and the whole subnet of
+// every interface except the one with the default route (your LAN, which
+// stays reachable like the internet). Code in the box can't change routes:
+// it has no capabilities in that namespace. Addresses that appear after
+// the box starts (a VPN connecting) aren't covered.
+function hostBlocks(ip) {
+  if (!ip) return []
+  const r = spawnSync(ip, ['-4', '-o', 'addr', 'show'], { encoding: 'utf8' })
+  if (r.status !== 0) throw new HazboxError(`couldn't list this machine's addresses (${ip} addr show failed), so they can't be made unreachable. Nothing was run.`)
+  const out = r.stdout
+  const def = readTrim('/proc/net/route').split('\n').slice(1).map(l => l.trim().split(/\s+/)).find(f => f[1] === '00000000')?.[0]
+  const blocks = new Set()
+  for (const line of out.split('\n')) {
+    const m = line.match(/^\d+:\s+(\S+)\s+inet\s+(\d+\.\d+\.\d+\.\d+)\/(\d+)/)
+    if (!m || m[2].startsWith('127.')) continue
+    const [, dev, addr, len] = m
+    blocks.add(`${addr}/32`)
+    if (dev !== def && +len > 0) {
+      const n = addr.split('.').reduce((v, o) => v * 256 + +o, 0)
+      const net = n - (n % 2 ** (32 - len))
+      blocks.add(`${[24, 16, 8, 0].map(sh => Math.floor(net / 2 ** sh) % 256).join('.')}/${len}`)
+    }
+  }
+  return [...blocks]
+}
+
+export function run(cmd, opts = {}) {
+  if (process.platform !== 'linux') throw new HazboxError('hazbox run supports Linux today; macOS support is in progress. Nothing was run.')
+  const bwrap = findBwrap()
+  if (!bwrap) throw new HazboxError('bubblewrap is not installed. Install it with your package manager, e.g.\n  sudo apt install bubblewrap   # Debian/Ubuntu\n  sudo dnf install bubblewrap   # Fedora\n  sudo pacman -S bubblewrap     # Arch\nNothing was run.')
+  const info = bwrapInfo(bwrap)
+  const { overlay } = info
+  const pasta = !opts.offline && info.pasta ? findBin('pasta') : null
+  // No passt: say so once. passt installed but failing: say so every run
+  // (the full fix the first time, and always in `hazbox check`).
+  if (!opts.offline && !pasta && !info.pastaError) noticeOnce('no-passt', `hazbox: ${NO_PASST}. This note shows once.`)
+  if (!opts.offline && !pasta && info.pastaError) {
+    if (!noticeOnce('pasta-failed', `hazbox: pasta is installed but can't start here (${info.pastaError}), so code in the box can reach services on your localhost.${/uid_map|namespace/i.test(info.pastaError) ? userNsHint('pasta', `${findBin('pasta')}{,.avx2}`) : ''}`))
+      console.error(`hazbox: pasta can't start here (${info.pastaError}), so the box can reach your localhost. \`hazbox check\` shows the fix.`)
+  }
+  const projectDir = findProject(opts.cwd ?? process.cwd(), os.homedir(), opts.here)
+  const reg = register(projectDir, opts.gitWrite)
+  let claim
+  try { claim = overlay ? claimLayers(stateDir(projectDir)) : null } catch (e) { reg.release(); throw e }
+  let built
+  try { built = buildArgs({ ...opts, overlay, layers: claim?.layers, pasta: pasta ? boxNameservers(info.pastaFeat) : false, agent: path.basename(cmd[0]) }) } catch (e) { claim?.release(); reg.release(); throw e }
+  const { args, state, env: boxEnv, pins } = built
+
+  // fd 3: the seccomp filter, which bwrap reads before running cmd.
+  // Every other fd this process inherited (from a terminal multiplexer, an
+  // editor, an agent or CI) is pointed at /dev/null, so none reach the box.
+  const devnull = fs.openSync('/dev/null', 'r')
+  const stdio = ['inherit', 'inherit', 'inherit', devnull]
+  const filter = seccompFilter()
+  if (!filter) throw new HazboxError(`hazbox's syscall filter (which blocks typing into your terminal and reading your keyring) supports x86-64 and arm64; this machine is ${process.arch}. Nothing was run.`)
+  // A file per run, so parallel runs can't truncate it under each other.
+  const seccompFile = path.join(state, `seccomp.${process.pid}.bpf`)
+  if (filter) {
+    fs.writeFileSync(seccompFile, filter)
+    stdio[3] = fs.openSync(seccompFile, 'r')
+    args.push('--seccomp', '3')
+  }
+  // Only fds without close-on-exec would cross into bwrap; Node's own have it.
+  const O_CLOEXEC = 0o2000000
+  const inherited = fs.readdirSync('/proc/self/fd').map(Number).filter(n => n > 3 && n !== devnull && n !== stdio[3]).filter(n => {
+    const flags = readTrim(`/proc/self/fdinfo/${n}`).match(/^flags:\s+([0-7]+)/m)?.[1]
+    return flags !== undefined && !(parseInt(flags, 8) & O_CLOEXEC)
+  })
+  for (let n = stdio.length; n <= Math.max(0, ...inherited); n++) stdio.push(inherited.includes(n) ? devnull : 'ignore')
+
+  return new Promise(resolve => {
+    // bwrap and pasta get only the box's environment, never yours: bwrap's
+    // helper stays as pid 1 inside the box, where /proc/1/environ is readable.
+    // Between hazbox's checks and bwrap's mounts, a box running in a
+    // folder above this project could swap the project or its .git for a
+    // symlink, and bwrap would mount whatever it points at. So the box
+    // first checks that every pinned mount is the folder hazbox checked,
+    // and runs nothing if one isn't.
+    const statBin = findBin('stat', ['/usr/bin', '/bin'])
+    if (!statBin) throw new HazboxError('hazbox needs the stat command (coreutils) to check the box before running. Nothing was run.')
+    // The check reads the mount table, which a file swapped afterwards
+    // can't change: each pinned path must have a mount at exactly that
+    // path, of exactly the folder hazbox checked. (A symlink swapped in at
+    // the destination makes bwrap mount somewhere else; one swapped in at
+    // the source makes it mount something else.) Then the inode, as a
+    // second check.
+    const awk = findBin('awk', ['/usr/bin', '/bin'])
+    if (!awk) throw new HazboxError('hazbox needs awk to check the box before running. Nothing was run.')
+    const inner = ['/bin/sh', '-c', `s=$1; a=$2; shift 2
+while [ "$1" != -- ]; do
+  if ! MP="$1" ROOT="$2" "$a" '$5 == ENVIRON["MP"] && $4 == ENVIRON["ROOT"] { found = 1 } END { exit !found }' /proc/self/mountinfo ||
+     [ "$("$s" -L -c %d:%i -- "$(printf '%b' "$1")" 2>/dev/null)" != "$3" ]; then
+    echo "hazbox: $1 changed while the box was starting, so nothing was run." >&2; exit 125
+  fi
+  shift 3
+done
+shift; exec "$@"`, 'sh', statBin, awk, ...pins, '--', ...cmd]
+    let file = bwrap, argv = [...args, '--', ...inner], watch = null, watchFd = null
+    if (pasta) {
+      // A shell in pasta's namespace (its pid 1) routes this machine's
+      // other addresses nowhere, refusing to run if that fails; reopens the
+      // seccomp filter as fd 3 (pasta closes inherited fds); runs bwrap;
+      // and kills it if hazbox goes away for any reason, which it notices
+      // as end-of-file on a FIFO only hazbox holds open. Nothing else ties
+      // the box to hazbox: pasta outlives its parent, and bwrap's
+      // parent-death hook doesn't survive its switch into pasta's user
+      // namespace. When pid 1 exits, the kernel kills the rest.
+      const ip = findBin('ip', ['/usr/sbin', '/sbin', '/usr/bin', '/bin'])
+      const blocks = hostBlocks(ip)
+      watch = path.join(state, `watch.${process.pid}`)
+      fs.rmSync(watch, { force: true })
+      if (spawnSync('mkfifo', ['-m', '600', watch]).status !== 0) throw new HazboxError(`couldn't create ${watch}. Nothing was run.`)
+      watchFd = fs.openSync(watch, 'r+')
+      file = pasta
+      argv = [...pastaArgs(info.pastaFeat, opts.localhost), '--', '/bin/sh', '-c', `f=$1; w=$2; shift 2
+${blocks.length ? `printf 'route add unreachable %s\\n' ${blocks.join(' ')} | ${ip} -batch - || { echo "hazbox: couldn't make this machine's other addresses unreachable, so nothing was run." >&2; exit 125; }` : ''}
+(${findBin('cat')} "$w" >/dev/null; kill -KILL -1) 2>/dev/null &
+"$@" 3<"$f"`, 'sh', filter ? seccompFile : '/dev/null', watch, bwrap, ...args, '--', ...inner]
+    }
+    // The same fd map for pasta: newer pasta closes inherited fds itself,
+    // but older ones (Ubuntu 24.04's) pass them on.
+    const child = spawn(file, argv, { stdio, env: boxEnv })
+    const done = code => {
+      claim?.release()
+      reg.release()
+      fs.rmSync(seccompFile, { force: true })
+      if (watch) { try { fs.closeSync(watchFd) } catch {} fs.rmSync(watch, { force: true }) }
+      resolve(code)
+    }
+    // Ctrl-C reaches the child through the terminal; don't die before it does.
+    const ignore = () => {}
+    // A SIGINT that didn't come from the terminal (a CI runner, an IDE)
+    // only reached hazbox, so pass it on.
+    const tty = process.stdin.isTTY
+    process.on('SIGINT', tty ? ignore : () => fwd('SIGINT'))
+    process.on('SIGQUIT', tty ? ignore : () => fwd('SIGQUIT'))
+    // Under pasta, pasta exits without passing signals on, and pid 1 of its
+    // namespace (the shell above) only takes SIGKILL from out here. So
+    // signal the command itself, below the bwrap processes. If the box is
+    // still there 5 s later (the command ignored it), kill pid 1, which
+    // takes the whole box down. pasta reports a killed child as exit 0,
+    // so remember the signal.
+    let forwarded = null, exited = false
+    const fwd = sig => {
+      forwarded = sig
+      if (!pasta) return child.kill(sig)
+      const pid1 = childrenOf(child.pid)
+      let level = pid1.flatMap(childrenOf).filter(p => readTrim(`/proc/${p}/comm`) === 'bwrap')
+      while (level.length && level.every(p => readTrim(`/proc/${p}/comm`) === 'bwrap')) level = level.flatMap(childrenOf)
+      for (const p of level) try { process.kill(p, sig) } catch {}
+      setTimeout(() => { if (!exited) for (const p of pid1) try { process.kill(p, 'SIGKILL') } catch {} }, level.length ? 5000 : 0).unref()
+    }
+    process.on('SIGTERM', fwd)
+    process.on('SIGHUP', fwd)
+    child.on('error', e => { console.error(`hazbox: ${e.message}`); done(127) })
+    child.on('exit', (code, sig) => {
+      exited = true
+      sig ??= code === 0 ? forwarded : null
+      done(sig ? 128 + (os.constants.signals[sig] ?? 1) : code)
+    })
+  })
+}
+
+function childrenOf(pid) {
+  try { return fs.readdirSync(`/proc/${pid}/task`).flatMap(t => readTrim(`/proc/${pid}/task/${t}/children`).split(/\s+/).filter(Boolean).map(Number)) } catch { return [] }
+}
+
+// Running boxes, one file each in hazbox's own state, which no box can see.
+// Code in a box can change anything in its project, including a project
+// nested inside it (a nested git repo or submodule): it could swap that
+// project's folder or .git for a symlink in the moment between hazbox's
+// checks and bwrap's mounts, and bwrap would mount what the symlink points
+// at, such as your real ~/.ssh. So a box doesn't start while a box for a
+// folder containing its project (or, with --git-write there, its git dirs)
+// is running.
+function register(project, gitWrite) {
+  const dir = ownDir(path.join(dataDir(), 'running'))
+  const started = pid => readTrim(`/proc/${pid}/stat`).split(') ').pop()?.split(' ')[19] ?? ''
+  const me = path.join(dir, String(process.pid))
+  const dirs = (() => { try { return gitDirs(project)?.dirs ?? [] } catch { return [] } })()
+  fs.writeFileSync(me, JSON.stringify({ project, gitWrite: !!gitWrite, started: started(process.pid) }))
+  const release = () => fs.rmSync(me, { force: true })
+  for (const f of fs.readdirSync(dir)) {
+    if (f === String(process.pid)) continue
+    let other
+    try { other = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')) } catch { continue }
+    if (!other.started || started(+f) !== other.started) { fs.rmSync(path.join(dir, f), { force: true }); continue }
+    const q = other.project
+    const contains = project !== q && within(project, q)
+    const gitInside = other.gitWrite && dirs.some(g => within(g, path.join(q, '.git')) && !within(project, q))
+    if (contains || gitInside) {
+      release()
+      throw new HazboxError(`a hazbox run for ${q} is running, and code there can change ${contains ? 'this project' : "this project's git dir"} while this box is being set up. Stop that run first (it's process ${f}). Nothing was run.`)
+    }
+  }
+  return { release }
+}
+
+// Prints text the first time only; returns whether it printed.
+function noticeOnce(name, text) {
+  const flag = path.join(ownDir(dataDir()), `noticed-${name}`)
+  if (fs.existsSync(flag)) return false
+  console.error(text)
+  try { fs.writeFileSync(flag, '') } catch {}
+  return true
+}
+
+// The project's cache layers, unless another live run of it holds them; then
+// a throwaway set for this run. Two runs that both find a stale lock at the
+// same instant can still end up sharing; that only risks this project's own
+// cache layer.
+function claimLayers(state) {
+  ownDir(state)
+  const lock = path.join(state, 'layers.lock')
+  const runs = path.join(state, 'runs')
+  const alive = pid => { try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' } }
+  for (let i = 0; i < 2; i++) {
+    try {
+      fs.writeFileSync(lock, String(process.pid), { flag: 'wx' })
+      for (const d of fs.existsSync(runs) ? fs.readdirSync(runs) : []) if (!alive(+d)) fs.rmSync(path.join(runs, d), { recursive: true, force: true })
+      return { layers: state, release: () => { if (readTrim(lock) === String(process.pid)) fs.rmSync(lock, { force: true }) } }
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e
+      const pid = +readTrim(lock)
+      if (pid && alive(pid)) break
+      fs.rmSync(lock, { force: true })
+    }
+  }
+  const layers = path.join(runs, String(process.pid))
+  fs.rmSync(layers, { recursive: true, force: true })
+  return { layers, release: () => fs.rmSync(layers, { recursive: true, force: true }) }
+}
+
+// What this bwrap can do here, checked once and cached by the binary's size
+// and mtime (checking costs ~10 ms). A failed check isn't cached, so fixing
+// the system and rerunning works.
+function bwrapInfo(bwrap) {
+  const data = ownDir(dataDir())
+  const file = path.join(data, 'bwrap.json')
+  const st = fs.statSync(bwrap)
+  // The caches hazbox would overlay; a new one means checking again.
+  const lowers = [path.join(os.homedir(), '.npm/_cacache'), path.join(os.homedir(), '.local/share/pnpm/store')].filter(p => fs.existsSync(p))
+  const pastaBin = findBin('pasta')
+  const pst = pastaBin && fs.statSync(pastaBin)
+  // v2: records pasta's features. A new AppArmor profile means checking
+  // again, so the printed fix takes effect on the next run.
+  let aa = ''
+  try { aa = String(fs.statSync('/etc/apparmor.d').mtimeMs) } catch {}
+  const key = `v2:${aa}:${bwrap}:${st.size}:${st.mtimeMs}:${lowers.join(':')}:${pst ? `${pst.size}:${pst.mtimeMs}` : 'no-pasta'}`
+  try {
+    const c = JSON.parse(fs.readFileSync(file, 'utf8'))
+    // A pasta failure is checked again on every run until it works, so
+    // one bad moment can't switch the network isolation off for good.
+    if (c.key === key && c.pastaError) {
+      Object.assign(c, probePasta(pastaBin, bwrap))
+      if (c.pasta) writeAtomic(file, c)
+    }
+    if (c.key === key) return c
+  } catch {}
+
+  const env = { PATH: '/usr/bin:/bin' }
+  const base = ['--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--unshare-pid']
+  const ok = spawnSync(bwrap, [...base, 'true'], { env, encoding: 'utf8' })
+  if (ok.status !== 0) throw new HazboxError(`bubblewrap can't create a sandbox on this system: ${ok.stderr.trim() || `exit ${ok.status}`}. Nothing was run.${userNsHint('bwrap', bwrap)}`)
+
+  // Cache overlays need bwrap 0.10+ and overlayfs in a user namespace over
+  // each cache, with the upper layer on the filesystem hazbox keeps state on.
+  // If the check itself breaks (rather than bwrap saying no), run without
+  // overlays this time and check again next run.
+  let overlay = false, settled = true
+  const v = spawnSync(bwrap, ['--version'], { env, encoding: 'utf8' }).stdout.match(/(\d+)\.(\d+)/)
+  if (v && (+v[1] > 0 || +v[2] >= 10) && lowers.length) {
+    let probe
+    try {
+      probe = fs.mkdtempSync(path.join(data, 'overlay-probe-'))
+      const mounts = lowers.flatMap((lower, i) => {
+        const upper = path.join(probe, `${i}/upper`), work = path.join(probe, `${i}/work`)
+        fs.mkdirSync(upper, { recursive: true })
+        fs.mkdirSync(work, { recursive: true })
+        return ['--overlay-src', lower, '--overlay', upper, work, lower]
+      })
+      overlay = spawnSync(bwrap, [...base, ...mounts, 'true'], { env }).status === 0
+    } catch { settled = false }
+    try { if (probe) fs.rmSync(probe, { recursive: true, force: true }) } catch {}
+  }
+  // pasta needs its own user namespace, which AppArmor or an old passt
+  // package may refuse; then hazbox runs on the host network and says so.
+  const info = { key, overlay, ...probePasta(pastaBin, bwrap) }
+  if (settled) {
+    writeAtomic(file, info)
+  }
+  return info
+}
+
+// Written whole, then renamed, so a parallel run never reads half of it.
+function writeAtomic(file, obj) {
+  const tmp = `${file}.${process.pid}`
+  try { fs.writeFileSync(tmp, JSON.stringify(obj)); fs.renameSync(tmp, file) } catch { try { fs.rmSync(tmp, { force: true }) } catch {} }
+}
+
+function probePasta(pastaBin, bwrap) {
+  if (!pastaBin) return { pasta: false, pastaError: '', pastaFeat: null }
+  if (!findBin('ip', ['/usr/sbin', '/sbin', '/usr/bin', '/bin'])) return { pasta: false, pastaError: 'the ip command (iproute2) is missing', pastaFeat: null }
+  const pastaFeat = pastaFeatures(pastaBin)
+  const base = ['--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--unshare-pid', '--unshare-user', '--uid', String(process.getuid()), '--gid', String(process.getgid())]
+  const r = spawnSync(pastaBin, [...pastaArgs(pastaFeat, [], 'none'), '--', bwrap, ...base, 'true'], { env: { PATH: '/usr/bin:/bin' }, encoding: 'utf8', timeout: 20000 })
+  const ok = r.status === 0
+  return { pasta: ok, pastaError: ok ? '' : (r.stderr || '').trim().split('\n')[0] || `exit ${r.status}`, pastaFeat }
+}
+
+const NO_PASST = 'Code in the box can reach services listening on your localhost (databases, dev tools, local AI proxies).\nInstall passt to close that: sudo apt install passt   (dnf/pacman: passt)'
+// What hazbox tells you when the box shares your localhost.
+export function networkAdvice() {
+  const pastaBin = findBin('pasta')
+  if (!pastaBin) return NO_PASST
+  const { pasta, pastaError } = probePasta(pastaBin, findBwrap() ?? 'bwrap')
+  if (pasta) return ''
+  return `pasta is installed but can't start here (${pastaError}), so code in the box can reach services on your localhost.${/uid_map|namespace/i.test(pastaError) ? userNsHint('pasta', `${pastaBin}{,.avx2}`) : ''}`
+}
+
+// Ubuntu 23.10+ blocks unprivileged user namespaces unless an AppArmor
+// profile allows the program. 24.04's bwrap package has no such profile.
+function userNsHint(name, attach) {
+  if (readTrim('/proc/sys/kernel/apparmor_restrict_unprivileged_userns') !== '1') return ''
+  return `
+
+Your system restricts user namespaces (kernel.apparmor_restrict_unprivileged_userns=1)
+and ${name} has no AppArmor profile that allows them. Add one, once:
+
+sudo tee /etc/apparmor.d/${name} >/dev/null <<'EOF'
+abi <abi/4.0>,
+include <tunables/global>
+profile ${name} ${attach} flags=(unconfined) {
+  userns,
+  include if exists <local/${name}>
+}
+EOF
+sudo apparmor_parser -r /etc/apparmor.d/${name}
+
+This lets ${name}, and only ${name}, create user namespaces.`
+}

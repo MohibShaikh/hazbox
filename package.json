@@ -1,0 +1,36 @@
+{
+  "name": "hazbox",
+  "version": "1.0.0",
+  "description": "Run commands and coding agents where they can see your project and nothing else.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MohibShaikh/hazbox.git"
+  },
+  "homepage": "https://github.com/MohibShaikh/hazbox#readme",
+  "bugs": {
+    "url": "https://github.com/MohibShaikh/hazbox/issues"
+  },
+  "type": "module",
+  "bin": {
+    "hazbox": "bin/hazbox.mjs"
+  },
+  "files": [
+    "bin",
+    "src"
+  ],
+  "engines": {
+    "node": ">=18.17"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "sandbox",
+    "security",
+    "npm",
+    "supply-chain",
+    "agents",
+    "bubblewrap"
+  ],
+  "license": "MIT"
+}
