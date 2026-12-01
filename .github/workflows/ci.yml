@@ -1,0 +1,90 @@
+name: ci
+on:
+  # Branches only: a version tag points at a commit ci already tested.
+  push:
+    branches: ['**']
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-22.04]
+        node: [18, 20, 22, 24]
+        include:
+          - os: ubuntu-24.04-arm
+            node: 22
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+      # passt gives the box its own network. Where a release lacks it (22.04),
+      # hazbox runs on the host network, and the tests check that too.
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo apt-get install -y passt || echo "no passt package on this release"
+      - name: where user namespaces are blocked, hazbox runs nothing and its printed fix works
+        if: matrix.os != 'ubuntu-22.04'
+        run: bash scripts/ci-apparmor.sh
+      # TAP output, so the checks below can grep it (Node 23+ defaults to another format).
+      - run: node --test --test-reporter=tap test/*.test.mjs > test.log 2>&1 || (cat test.log; exit 1)
+      - run: grep -E '^(not )?ok|^# (pass|fail|skip)' test.log
+      - name: where passt is installed, the pasta network test ran and passed
+        if: matrix.os != 'ubuntu-22.04'
+        run: |
+          grep -E '^ok .* pasta: the internet works' test.log
+      - name: leak check inside the box reports nothing but network
+        run: bash scripts/ci-leak-check.sh
+
+  # Ubuntu's bubblewrap is 0.6 (22.04) or 0.9 (24.04). Build 0.11.1 to test
+  # what needs 0.10+ (the npm cache overlay).
+  linux-bwrap-0-11:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      # The built bwrap is cached, keyed by version and runner image, so most
+      # runs skip the build. The source tarball's hash is checked on build.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: bwrap-cache
+        with:
+          path: ~/bwrap-root
+          key: bwrap-0.11.1-${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04
+      - name: build bubblewrap 0.11.1
+        if: steps.bwrap-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update && sudo apt-get install -y meson ninja-build libcap-dev pkg-config
+          curl -sSLO https://github.com/containers/bubblewrap/releases/download/v0.11.1/bubblewrap-0.11.1.tar.xz
+          echo "c1b7455a1283b1295879a46d5f001dfd088c0bb0f238abb5e128b3583a246f71  bubblewrap-0.11.1.tar.xz" | sha256sum -c
+          tar xf bubblewrap-0.11.1.tar.xz
+          cd bubblewrap-0.11.1
+          meson setup _build --prefix=/usr/local -Dman=disabled -Dselinux=disabled -Dtests=false -Dbash_completion=disabled -Dzsh_completion=disabled
+          ninja -C _build
+          DESTDIR=$HOME/bwrap-root ninja -C _build install
+      - name: install bubblewrap 0.11.1 and passt
+        run: |
+          sudo apt-get remove -y bubblewrap || true
+          sudo cp -a ~/bwrap-root/usr/local/. /usr/local/
+          sudo apt-get install -y passt || (sudo apt-get update && sudo apt-get install -y passt)
+          /usr/local/bin/bwrap --version
+      - run: bash scripts/ci-apparmor.sh
+      - name: tests pass, and the cache overlay and pasta tests ran
+        run: |
+          node --test --test-reporter=tap test/*.test.mjs > out.txt 2>&1 || (cat out.txt; exit 1)
+          grep -E '^ok .* npm cache: the box reads your cache' out.txt
+          grep -E '^ok .* pnpm store: the box reads your store' out.txt
+          grep -E '^ok .* pasta: the internet works' out.txt
