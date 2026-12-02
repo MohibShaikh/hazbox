@@ -87,4 +87,4 @@ jobs:
           node --test --test-reporter=tap test/*.test.mjs > out.txt 2>&1 || (cat out.txt; exit 1)
           grep -E '^ok .* npm cache: the box reads your cache' out.txt
           grep -E '^ok .* pnpm store: the box reads your store' out.txt
-          grep -E '^ok .* pasta: the internet works' out.txt
+          grep -E '^ok .* pasta, --open-net: the internet works' out.txt && grep -E '^ok .* network: only allowed domains' out.txt
