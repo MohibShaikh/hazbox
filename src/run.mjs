@@ -499,7 +499,7 @@ export async function run(cmd, opts = {}) {
   let proxy = null
   if (!opts.offline && !opts.openNet) {
     try { proxy = await startProxy({ allow: [...DEFAULT_ALLOW, ...userAllow(), ...(opts.allow ?? [])], onBlock: blockReporter() }) } catch (e) { claim?.release(); reg.release(); throw e }
-    Object.assign(boxEnv, proxyEnv(proxy.port))
+    Object.assign(boxEnv, proxyEnv(proxy.port, boxEnv.PATH.split(':').filter(d => !d.startsWith('/run/')), boxEnv.NODE_OPTIONS))
     if (!pasta) noticeOnce('no-netlimit', `hazbox: without pasta, the box's network can't be limited to the allowed domains; only programs that use the proxy settings are limited. ${NO_PASST.split('\n')[1] ?? ''}`)
   }
 

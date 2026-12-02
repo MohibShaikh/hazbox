@@ -8,6 +8,7 @@ import net from 'node:net'
 import dns from 'node:dns'
 import http from 'node:http'
 import path from 'node:path'
+import { spawnSync } from 'node:child_process'
 
 // Allowed by default: where packages, code and agent replies come from. A
 // leading dot also allows every subdomain.
@@ -117,14 +118,22 @@ export function startProxy({ allow, onBlock = () => {} }) {
 }
 
 // Proxy settings for the box. Most tools read the lowercase or uppercase
-// form; Node's own fetch reads them with NODE_USE_ENV_PROXY (Node 24+).
-export function proxyEnv(port) {
+// form; Node's own fetch and https read them with NODE_USE_ENV_PROXY (Node
+// 22.21+ and 24+), which also prints an "experimental" warning from every
+// Node process unless switched off. Node before 20.11 refuses to start with
+// that switch, so it's set only when the box's node (first on its PATH) is
+// new enough.
+export function proxyEnv(port, bins = [], nodeOptions = '') {
   const url = `http://127.0.0.1:${port}`
-  return {
+  const env = {
     HTTP_PROXY: url, HTTPS_PROXY: url, http_proxy: url, https_proxy: url,
     NO_PROXY: 'localhost,127.0.0.1,::1', no_proxy: 'localhost,127.0.0.1,::1',
     npm_config_proxy: url, npm_config_https_proxy: url, NODE_USE_ENV_PROXY: '1',
   }
+  const node = bins.map(d => path.join(d, 'node')).find(p => fs.existsSync(p))
+  const v = node && spawnSync(node, ['-v'], { encoding: 'utf8', env: {}, timeout: 5000 }).stdout?.match(/^v(\d+)\.(\d+)/)
+  if (v && (+v[1] > 20 || (+v[1] === 20 && +v[2] >= 11))) env.NODE_OPTIONS = `${nodeOptions} --disable-warning=UNDICI-EHPA`.trim()
+  return env
 }
 
 // Prints each blocked host once per run.

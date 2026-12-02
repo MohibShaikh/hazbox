@@ -155,8 +155,9 @@ exit $s
   const profileFile = path.join(state, `sandbox.${process.pid}.sb`)
   fs.writeFileSync(profileFile, profile)
 
-  const boxEnv = { HOME: fakeHome, TMPDIR: fakeTmp + '/', PATH: bins.join(':'), HAZBOX: '1', ...(proxy ? proxyEnv(proxy.port) : {}) }
+  const boxEnv = { HOME: fakeHome, TMPDIR: fakeTmp + '/', PATH: bins.join(':'), HAZBOX: '1' }
   for (const k of [...ENV_ALLOW, ...(opts.extraEnv ?? [])]) if (env[k] != null) boxEnv[k] = env[k]
+  if (proxy) Object.assign(boxEnv, proxyEnv(proxy.port, bins, boxEnv.NODE_OPTIONS))
   if (!(opts.extraEnv ?? []).includes('NPM_CONFIG_UPDATE_NOTIFIER')) boxEnv.NPM_CONFIG_UPDATE_NOTIFIER = 'false'
   const gitConf = k => { const r = spawnSync('git', ['config', k], { cwd: project, encoding: 'utf8' }); return r.status === 0 ? r.stdout.trim() : '' }
   const name = gitConf('user.name'), email = gitConf('user.email')
