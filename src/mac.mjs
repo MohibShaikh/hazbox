@@ -120,7 +120,9 @@ export async function runMac(cmd, opts = {}) {
   // Toolchains in your home are readable, never writable.
   const readOnly = []
   const bins = [path.dirname(process.execPath)]
-  const toolDirs = [...TOOL_DIRS, ...MAC_TOOL_DIRS].map(d => path.join(HOME, d)).filter(p => fs.existsSync(p)).map(p => fs.realpathSync(p))
+  // In $HOME, and in your home from the user database if $HOME points elsewhere.
+  const homes = [...new Set([HOME, os.userInfo().homedir].filter(Boolean))]
+  const toolDirs = homes.flatMap(h => [...TOOL_DIRS, ...MAC_TOOL_DIRS].map(d => path.join(h, d))).filter(p => fs.existsSync(p)).map(p => fs.realpathSync(p))
   readOnly.push(...toolDirs)
   // The node running hazbox: inside a toolchain dir it's covered above; a
   // loose binary elsewhere in a hidden folder gets the binary alone, never
