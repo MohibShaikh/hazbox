@@ -1,0 +1,175 @@
+// hazbox run on macOS, via the system sandbox (sandbox-exec, Seatbelt).
+//
+// macOS can't give a process its own view of the filesystem the way bwrap
+// does on Linux, so the box is a sandbox profile instead: the kernel checks
+// every file open, socket connect and IPC lookup against it. The profile
+// starts from "allow" and takes away what matters:
+//
+// Hidden: the contents of your home, other users' homes, mounted drives and
+// the shared temp folders; the keychain, the clipboard and LaunchServices
+// (`open`, which starts programs outside the box); Apple Events to other
+// apps; signals to processes outside the box; every unix socket (ssh-agent,
+// Docker) except DNS; your localhost; every env var not on a short allowlist.
+// Writable: only the project, the box's own home and tmp. .git is read-only
+// unless --git-write, and then its hooks and config stay read-only.
+//
+// The kernel checks the real path of every access, after symlinks, so a
+// symlink planted in the project can't point the box anywhere else.
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { spawn, spawnSync } from 'node:child_process'
+import {
+  HazboxError, ENV_ALLOW, TOOL_DIRS, findProject, dataDir, stateDir, ownDir, gitDirs, findGit, within, readTrim,
+} from './run.mjs'
+
+const SANDBOX_EXEC = '/usr/bin/sandbox-exec'
+// Toolchains that live in your macOS home, on top of the shared list.
+const MAC_TOOL_DIRS = ['Library/pnpm', '.bun']
+// Mach services that hand out secrets or start programs outside the box.
+const MACH_DENY = [
+  'com.apple.SecurityServer', 'com.apple.securityd.xpc', 'com.apple.security.agent', 'com.apple.security.keychain-circle-notification',
+  'com.apple.secd', 'com.apple.trustd.agent',
+  'com.apple.pasteboard.1',
+  'com.apple.coreservices.launchservicesd', 'com.apple.coreservices.quarantine-resolver', 'com.apple.lsd.mapdb', 'com.apple.lsd.modifydb', 'com.apple.lsd.open',
+  'com.apple.coreservices.appleevents', 'com.apple.ScriptEditor.launchd',
+]
+
+// A string in a sandbox profile.
+const q = s => `"${s.replace(/[\\"]/g, c => '\\' + c)}"`
+const sub = p => `(subpath ${q(p)})`
+const lit = p => `(literal ${q(p)})`
+
+export function macProfile({ home, project, fakeHome, fakeTmp, readOnly = [], git = null, gitWrite = false, offline = false, localPorts = [] }) {
+  const L = ['(version 1)', '(allow default)']
+  // Reading: names and sizes everywhere (tools resolve paths through your
+  // home), contents nowhere private, then the box's own folders back.
+  L.push(`(deny file-read-data file-read-xattr ${[home, '/Users', '/Volumes', '/private/tmp', '/private/var/tmp', '/private/var/folders', '/Library/Keychains'].map(sub).join(' ')})`)
+  L.push(`(allow file-read* ${[project, fakeHome, fakeTmp, ...readOnly].map(sub).join(' ')})`)
+  // Writing: only the project and the box's own home and tmp.
+  L.push('(deny file-write*)')
+  L.push(`(allow file-write* ${[project, fakeHome, fakeTmp].map(sub).join(' ')} ${['/dev/null', '/dev/zero', '/dev/dtracehelper', '/dev/ptmx'].map(lit).join(' ')} (regex #"^/dev/tty") (regex #"^/dev/fd/"))`)
+  if (git) {
+    const { dotgit, dirs } = git
+    if (!gitWrite) {
+      L.push(`(deny file-write* ${lit(dotgit)} ${[dotgit, ...dirs].map(sub).join(' ')})`)
+    } else {
+      // Git dirs outside the project (a worktree's main repo) become
+      // writable; what git runs or reads as settings stays read-only, and
+      // .git itself can't be renamed or replaced.
+      const outside = dirs.filter(g => !within(g, project))
+      if (outside.length) L.push(`(allow file-write* ${outside.map(sub).join(' ')})`)
+      const deny = [lit(dotgit)]
+      for (const g of dirs) {
+        deny.push(sub(path.join(g, 'hooks')), lit(path.join(g, 'config')), lit(path.join(g, 'config.worktree')), sub(path.join(g, 'modules')), sub(path.join(g, 'worktrees')))
+        if (g !== dotgit) deny.push(lit(g))
+      }
+      L.push(`(deny file-write* ${deny.join(' ')})`)
+      // A worktree's own git dir sits in the main repo's worktrees/ folder.
+      const own = dirs.find(x => dirs.some(g => g !== x && within(x, path.join(g, 'worktrees'))))
+      if (own) L.push(`(allow file-write* ${sub(own)})`, `(deny file-write* ${sub(path.join(own, 'hooks'))} ${lit(path.join(own, 'config'))} ${lit(path.join(own, 'config.worktree'))})`)
+    }
+  }
+  // Network: the internet, not your localhost or unix sockets (ssh-agent,
+  // Docker), except the DNS resolver.
+  if (offline) L.push('(deny network-outbound)')
+  else {
+    L.push('(deny network-outbound (remote ip "localhost:*"))')
+    for (const p of localPorts) L.push(`(allow network-outbound (remote ip "localhost:${p}"))`)
+    L.push('(deny network-outbound (remote unix-socket))')
+    L.push(`(allow network-outbound (remote unix-socket ${['/private/var/run/mDNSResponder'].map(p => `(path-literal ${q(p)})`).join(' ')}))`)
+  }
+  L.push(`(deny mach-lookup ${MACH_DENY.map(n => `(global-name ${q(n)})`).join(' ')})`)
+  L.push('(deny appleevent-send)')
+  L.push('(deny signal)', '(allow signal (target same-sandbox))')
+  return L.join('\n') + '\n'
+}
+
+export async function runMac(cmd, opts = {}) {
+  if (!fs.existsSync(SANDBOX_EXEC)) throw new HazboxError(`${SANDBOX_EXEC} is missing, so hazbox can't sandbox anything here. Nothing was run.`)
+  const env = process.env
+  const HOME = fs.realpathSync(os.homedir())
+  const project = findProject(opts.cwd ?? process.cwd(), HOME, opts.here)
+  const data = fs.realpathSync(ownDir(dataDir()))
+  if (within(data, project) || within(project, data)) throw new HazboxError(`refusing to run: hazbox keeps its state in ${data}, which overlaps the project ${project}`)
+  const state = fs.realpathSync(ownDir(stateDir(project)))
+  const fakeHome = ownDir(path.join(state, 'home'))
+  const fakeTmp = ownDir(path.join(state, 'tmp'))
+  if (readTrim(path.join(state, 'project')) !== project) fs.writeFileSync(path.join(state, 'project'), project)
+
+  // Toolchains in your home are readable, never writable.
+  const readOnly = []
+  const nodeRoot = fs.realpathSync(path.dirname(path.dirname(process.execPath)))
+  if (within(nodeRoot, HOME) || within(nodeRoot, '/private') || within(nodeRoot, '/Users')) readOnly.push(nodeRoot)
+  const bins = [path.dirname(process.execPath)]
+  const toolDirs = [...TOOL_DIRS, ...MAC_TOOL_DIRS].map(d => path.join(HOME, d)).filter(p => fs.existsSync(p)).map(p => fs.realpathSync(p))
+  readOnly.push(...toolDirs)
+  for (const p of (env.PATH || '').split(':')) {
+    if (!p || bins.includes(p)) continue
+    let rp = p
+    try { rp = fs.realpathSync(p) } catch {}
+    const tool = toolDirs.some(d => within(rp, d)) || within(rp, nodeRoot)
+    if (!tool && (within(rp, HOME) || within(rp, '/Users') || within(rp, '/private/tmp') || within(rp, '/private/var'))) continue
+    bins.push(p)
+  }
+  for (const p of ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin']) if (!bins.includes(p)) bins.push(p)
+
+  let git = gitDirs(project)
+  if (git) {
+    git = { dotgit: git.dotgit, dirs: git.dirs.map(d => fs.realpathSync(d)) }
+    readOnly.push(...git.dirs.filter(g => !within(g, project)))
+  }
+  // git refuses to write a read-only .git with a bare "Operation not
+  // permitted". A wrapper says why and what to do.
+  const realGit = !opts.gitWrite && git && findGit(bins, project)
+  if (realGit) {
+    const dir = ownDir(path.join(state, 'bin'))
+    fs.writeFileSync(path.join(dir, 'git'), `#!/bin/sh
+${JSON.stringify(realGit)} "$@"; s=$?
+if [ $s -ne 0 ]; then for a in "$@"; do case "$a" in
+  add|commit|checkout|switch|restore|stash|merge|rebase|reset|pull|fetch|cherry-pick|revert|tag|branch|am|apply|rm|mv|clean|gc|prune|worktree|submodule)
+    echo "hazbox: .git is read-only in the box, so git can't change it. To let commands inside commit, run: hazbox --git-write <command>" >&2; break;;
+esac; done; fi
+exit $s
+`, { mode: 0o755 })
+    readOnly.push(dir)
+    bins.unshift(dir)
+  }
+
+  const profile = macProfile({ home: HOME, project, fakeHome, fakeTmp, readOnly, git, gitWrite: opts.gitWrite, offline: opts.offline, localPorts: opts.localhost ?? [] })
+  const profileFile = path.join(state, `sandbox.${process.pid}.sb`)
+  fs.writeFileSync(profileFile, profile)
+
+  const boxEnv = { HOME: fakeHome, TMPDIR: fakeTmp + '/', PATH: bins.join(':'), HAZBOX: '1' }
+  for (const k of [...ENV_ALLOW, ...(opts.extraEnv ?? [])]) if (env[k] != null) boxEnv[k] = env[k]
+  if (!(opts.extraEnv ?? []).includes('NPM_CONFIG_UPDATE_NOTIFIER')) boxEnv.NPM_CONFIG_UPDATE_NOTIFIER = 'false'
+  const gitConf = k => { const r = spawnSync('git', ['config', k], { cwd: project, encoding: 'utf8' }); return r.status === 0 ? r.stdout.trim() : '' }
+  const name = gitConf('user.name'), email = gitConf('user.email')
+  if (name) Object.assign(boxEnv, { GIT_AUTHOR_NAME: name, GIT_COMMITTER_NAME: name })
+  if (email) Object.assign(boxEnv, { GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_EMAIL: email })
+
+  // Every fd this process inherited beyond stdio is replaced by /dev/null in
+  // the box, so a socket or file left open by whatever started hazbox
+  // (an editor, an agent, CI) doesn't reach it.
+  const stdio = ['inherit', 'inherit', 'inherit']
+  let fds = []
+  try { fds = fs.readdirSync('/dev/fd').map(Number).filter(n => n > 2 && n < 1024) } catch {}
+  for (let n = 3; n <= Math.max(2, ...fds); n++) stdio.push('ignore')
+
+  return new Promise(resolve => {
+    const child = spawn(SANDBOX_EXEC, ['-f', profileFile, ...cmd], { stdio, env: boxEnv, cwd: fs.realpathSync(opts.cwd ?? process.cwd()) })
+    const done = code => { fs.rmSync(profileFile, { force: true }); resolve(code) }
+    const tty = process.stdin.isTTY
+    let forwarded = null
+    const fwd = sig => { forwarded = sig; try { child.kill(sig) } catch {} }
+    process.on('SIGINT', tty ? () => {} : () => fwd('SIGINT'))
+    process.on('SIGQUIT', tty ? () => {} : () => fwd('SIGQUIT'))
+    process.on('SIGTERM', fwd)
+    process.on('SIGHUP', fwd)
+    child.on('error', e => { console.error(`hazbox: ${e.message}`); done(127) })
+    child.on('exit', (code, sig) => {
+      sig ??= code === 0 ? forwarded : null
+      done(sig ? 128 + (os.constants.signals[sig] ?? 1) : code)
+    })
+  })
+}

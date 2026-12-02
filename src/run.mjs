@@ -16,21 +16,25 @@ import { seccompFilter } from './seccomp.mjs'
 // Agents' own instructions and skills, mounted read-only when the command
 // is that agent, so it behaves as it does outside. Never their logins,
 // settings (hooks) or MCP config.
-const AGENT_FILES = {
+export const AGENT_FILES = {
   claude: ['.claude/CLAUDE.md', '.claude/skills', '.claude/agents', '.claude/commands', '.codex/AGENTS.md'],
   codex: ['.codex/AGENTS.md', '.codex/prompts', '.codex/skills'],
 }
-const ENV_ALLOW = ['USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'COLORTERM', 'NO_COLOR', 'FORCE_COLOR', 'TZ', 'NODE_ENV', 'CI', 'EDITOR']
+export const ENV_ALLOW = ['USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'COLORTERM', 'NO_COLOR', 'FORCE_COLOR', 'TZ', 'NODE_ENV', 'CI', 'EDITOR']
 // Toolchains that live in $HOME. Read-only, so code inside can't replace a
 // CLI you later run outside. Only these dirs, never their parents
 // (~/.cargo also holds credentials.toml).
-const TOOL_DIRS = ['.local/bin', '.local/share/fnm', '.nvm/versions', '.volta', '.local/share/pnpm', '.bun/bin', '.deno/bin',
+export const TOOL_DIRS = ['.local/bin', '.local/share/fnm', '.nvm/versions', '.volta', '.local/share/pnpm', '.bun/bin', '.deno/bin',
   '.pyenv', '.local/share/uv/python', '.local/share/uv/tools', '.local/share/claude/versions', '.local/share/fastshim', '.cargo/bin', '.rustup', 'go/bin', '.local/go', '.sdkman/candidates']
 // Never treat these as a project: mounting them read-write would hand the
 // box the secrets they hold.
 const HOME_DENY = ['.ssh', '.gnupg', '.aws', '.azure', '.config', '.kube', '.docker', '.npm', '.cargo', '.codex', '.claude',
-  '.local', '.password-store', '.mozilla', '.pki', '.var', '.cache']
-const SYSTEM_DENY = ['/etc', '/usr', '/bin', '/sbin', '/lib', '/lib32', '/lib64', '/boot', '/proc', '/sys', '/dev', '/run', '/var', '/root', '/snap']
+  '.local', '.password-store', '.mozilla', '.pki', '.var', '.cache', 'Library']
+const MAC = process.platform === 'darwin'
+const SYSTEM_DENY = ['/etc', '/usr', '/bin', '/sbin', '/lib', '/lib32', '/lib64', '/boot', '/proc', '/sys', '/dev', '/run', '/var', '/root', '/snap',
+  ...(MAC ? ['/System', '/Library', '/Applications', '/private', '/opt', '/cores'] : [])]
+// Temp folders where a project of its own is fine (the folder itself isn't).
+const TEMP_OK = ['/var/tmp', '/private/tmp', '/private/var/tmp', '/private/var/folders']
 const MARKERS = ['package.json', 'Cargo.toml', 'pyproject.toml', 'go.mod', 'deno.json', 'deno.jsonc', 'requirements.txt',
   'Gemfile', 'composer.json', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'CMakeLists.txt', 'Makefile', 'flake.nix']
 
@@ -41,10 +45,10 @@ function git(args, cwd) {
   return r.status === 0 ? r.stdout.trim() : ''
 }
 
-function within(p, dir) { return p === dir || p.startsWith(dir + path.sep) }
-function exists(p) { try { fs.lstatSync(p); return true } catch { return false } }
-function readTrim(p) { try { return fs.readFileSync(p, 'utf8').trim() } catch { return '' } }
-function real(p) { try { return fs.realpathSync(p) } catch { return '' } }
+export function within(p, dir) { return p === dir || p.startsWith(dir + path.sep) }
+export function exists(p) { try { fs.lstatSync(p); return true } catch { return false } }
+export function readTrim(p) { try { return fs.readFileSync(p, 'utf8').trim() } catch { return '' } }
+export function real(p) { try { return fs.realpathSync(p) } catch { return '' } }
 function isEmptyDir(p) { try { return fs.readdirSync(p).length === 0 } catch { return false } }
 
 // hazbox's own state, outside anything the box can write. Not
@@ -58,7 +62,7 @@ export function stateDir(project) {
 // mounts these, so a symlink would mount wherever it points.
 // Private to you (0700): other users on the machine mustn't plant files in
 // a box home or replace the git wrapper.
-function ownDir(p) {
+export function ownDir(p) {
   fs.mkdirSync(p, { recursive: true, mode: 0o700 })
   const st = fs.lstatSync(p)
   if (!st.isDirectory()) throw new HazboxError(`${p} is not a plain directory. Refusing to mount it.`)
@@ -85,15 +89,15 @@ export function findProject(cwd, HOME, here = false) {
   if (!project) {
     throw new HazboxError(`${cwd} doesn't look like a project (no git repo or project file such as package.json). Run from a project, or pass --here to use this folder.`)
   }
-  if (['/tmp', '/var/tmp', '/dev/shm'].includes(project)) throw new HazboxError(`refusing to expose ${project}: it's shared by every program on this machine. Make a folder inside it.`)
+  if (['/tmp', '/var/tmp', '/dev/shm', '/private/tmp', '/private/var/tmp'].includes(project)) throw new HazboxError(`refusing to expose ${project}: it's shared by every program on this machine. Make a folder inside it.`)
   // Where drives get mounted: a drive plugged in later would land inside.
-  if (['/mnt', '/media', path.join('/media', os.userInfo().username)].includes(project)) throw new HazboxError(`refusing to expose ${project}: drives get mounted there. Use a folder on the drive instead.`)
+  if (['/mnt', '/media', '/Volumes', path.join('/media', os.userInfo().username)].includes(project)) throw new HazboxError(`refusing to expose ${project}: drives get mounted there. Use a folder on the drive instead.`)
   if (project === '/' || within(home, project)) throw new HazboxError(`refusing to expose ${project}: it contains your home directory`)
   for (const d of HOME_DENY) {
     const p = path.join(home, d)
     if (within(project, p) || within(p, project)) throw new HazboxError(`refusing to expose ${project}: ~/${d} holds credentials or app data`)
   }
-  for (const d of SYSTEM_DENY) if (within(project, d) && !within(project, '/var/tmp')) throw new HazboxError(`refusing to expose system directory ${project}`)
+  for (const d of SYSTEM_DENY) if (within(project, d) && !TEMP_OK.some(t => project !== t && within(project, t))) throw new HazboxError(`refusing to expose system directory ${project}`)
   return project
 }
 
@@ -101,7 +105,7 @@ export function findProject(cwd, HOME, here = false) {
 // own, kept between runs; a throwaway dir while another run of the same
 // project holds them (overlayfs doesn't allow two mounts on one upper).
 export function buildArgs({ cwd = process.cwd(), offline = false, extraEnv = [], env = process.env, here = false, gitWrite = false, overlay = false, layers, pasta = false, agent = '' } = {}) {
-  if (process.platform !== 'linux') throw new HazboxError('hazbox run supports Linux today; macOS support is in progress. Nothing was run.')
+  if (process.platform !== 'linux') throw new HazboxError('hazbox run supports Linux and macOS. Nothing was run.')
   const HOME = os.homedir()
   const project = findProject(cwd, HOME, here)
 
@@ -359,7 +363,7 @@ function plain(p, kind) {
 // The git dirs the project uses, read from the files rather than from git,
 // and checked: a `.git` file written by an earlier run could point at any
 // other repo on the machine.
-function gitDirs(project) {
+export function gitDirs(project) {
   const dotgit = path.join(project, '.git')
   let st
   try { st = fs.lstatSync(dotgit) } catch { return null }
@@ -393,14 +397,14 @@ function gitDirs(project) {
 
 // The git the box would run anyway, from the PATH entries the box keeps
 // (system dirs and read-only toolchains), never one the box can replace.
-function findGit(bins, project) {
+export function findGit(bins, project) {
   for (const d of bins) {
     const g = path.join(d, 'git')
     if (path.isAbsolute(d) && !within(d, project) && !d.startsWith('/run/') && /^[\w/.+-]+$/.test(g) && fs.existsSync(g)) return g
   }
   return null
 }
-function findBin(name, dirs = ['/usr/bin', '/usr/local/bin', '/bin']) {
+export function findBin(name, dirs = ['/usr/bin', '/usr/local/bin', '/bin']) {
   for (const d of dirs) if (fs.existsSync(`${d}/${name}`)) return `${d}/${name}`
   return null
 }
@@ -466,8 +470,9 @@ function hostBlocks(ip) {
   return [...blocks]
 }
 
-export function run(cmd, opts = {}) {
-  if (process.platform !== 'linux') throw new HazboxError('hazbox run supports Linux today; macOS support is in progress. Nothing was run.')
+export async function run(cmd, opts = {}) {
+  if (MAC) return (await import('./mac.mjs')).runMac(cmd, opts)
+  if (process.platform !== 'linux') throw new HazboxError(`hazbox run supports Linux and macOS; this is ${process.platform}. Nothing was run.`)
   const bwrap = findBwrap()
   if (!bwrap) throw new HazboxError('bubblewrap is not installed. Install it with your package manager, e.g.\n  sudo apt install bubblewrap   # Debian/Ubuntu\n  sudo dnf install bubblewrap   # Fedora\n  sudo pacman -S bubblewrap     # Arch\nNothing was run.')
   const info = bwrapInfo(bwrap)

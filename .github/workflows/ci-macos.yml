@@ -1,7 +1,6 @@
 name: ci-macos
 # macOS runners can wait minutes in GitHub's queue, so this runs apart from
-# ci: releases wait for ci only. It checks that `check` works and that
-# running a command refuses (hazbox runs commands on Linux only).
+# ci. It runs the macOS box's tests against planted canary secrets.
 on:
   push:
     branches: ['**']
@@ -11,8 +10,12 @@ permissions:
 
 jobs:
   macos:
-    runs-on: macos-latest
-    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -22,12 +25,5 @@ jobs:
           node-version: 22
       - name: check runs on macOS
         run: node bin/hazbox.mjs check || test $? -eq 1
-      - name: run refuses on macOS instead of running unprotected
-        run: |
-          set +e
-          node bin/hazbox.mjs echo should-not-run > out.txt 2> err.txt
-          code=$?
-          set -e
-          test "$code" -eq 2
-          ! grep -q should-not-run out.txt
-          grep -q 'Linux today' err.txt
+      - name: macOS box tests
+        run: node --test --test-reporter=spec test/mac.test.mjs
