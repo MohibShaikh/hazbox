@@ -4,7 +4,7 @@ import { HazboxError, run } from '../src/run.mjs'
 
 const HELP = `hazbox: run commands and agents where they can see your project and nothing else.
 
-  hazbox <command> [args]        run a command in the box (Linux)
+  hazbox <command> [args]        run a command in the box (Linux, macOS)
   hazbox check [--json]          show what code running here could steal
   hazbox x <pkg>[@ver] [args]    show who published a package, then run it in the box
   hazbox prune [--all]           delete box state of projects that no longer exist

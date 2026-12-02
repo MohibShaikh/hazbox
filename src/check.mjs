@@ -255,7 +255,7 @@ export async function main(args) {
   const hiddenFiles = files.filter(i => !i.exposed).length
   console.log(`  ${green('blocked')}  ${hiddenFiles} other secret locations (not readable or not present)`)
   console.log(`\n  ${r.exposed} exposed.`)
-  if (r.exposed && !r.sandboxed) console.log(`  Run your commands as \`hazbox <command>\` to hide all of this.${LINUX ? '' : ' (Linux today, macOS in progress.)'}`)
+  if (r.exposed && !r.sandboxed) console.log(`  Run your commands as \`hazbox <command>\` to hide all of this.${LINUX || MAC ? '' : ' (Linux and macOS only.)'}`)
   console.log('  Nothing was sent anywhere; the network test only contacts example.com.\n')
   // Whether `hazbox <command>` can keep the box off your localhost here.
   if (LINUX && !r.sandboxed) {

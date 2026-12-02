@@ -27,7 +27,7 @@ function hzAsync(args, cwd = proj) {
 }
 function sh(cwd, ...args) { return spawnSync('git', args, { cwd, encoding: 'utf8' }) }
 function listen(where) {
-  return new Promise(r => { const s = net.createServer(c => c.end('hello')).listen(where, () => { servers.push(s); r(s) }) })
+  return new Promise(r => { const s = net.createServer(c => { c.on('error', () => {}); c.end('hello') }).listen(where, () => { servers.push(s); r(s) }) })
 }
 // A node one-liner run inside the box; prints what it got.
 const nodeIn = code => hz(['node', '-e', code])

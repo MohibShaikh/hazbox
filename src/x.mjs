@@ -92,22 +92,22 @@ export async function main(argv) {
   const spec = argv.shift()
   if (!spec) throw new HazboxError('usage: hazbox x [-y] [--json] [--offline] [--here] <package>[@version] [args...]')
   // Check the folder before fetching anything, so a refusal comes first.
-  if (!f.json && process.platform === 'linux') findProject(process.cwd(), os.homedir(), f.here)
+  if (!f.json && ['linux', 'darwin'].includes(process.platform)) findProject(process.cwd(), os.homedir(), f.here)
   const c = clean(await card(spec))
   if (f.json) { console.log(JSON.stringify(c, null, 2)); return 0 }
 
   const src = c.provenance ? 'provenance ✓' : c.trustedPublisher ? `trusted publishing ✓ (${c.trustedPublisher})` : 'published by hand'
-  const linux = process.platform === 'linux'
+  const boxed = ['linux', 'darwin'].includes(process.platform)
   process.stderr.write(`
   ${c.package}@${c.version}
   published  ${c.published ?? '?'}${c.ageDays !== null ? ` (${c.ageDays}d ago)` : ''} by ${c.publisher ?? '?'}
   usage      ${c.weeklyDownloads?.toLocaleString('en-US') ?? '?'} downloads/week · ${size(c.unpackedSize)} · ${c.dependencies} deps
   source     ${src} · ${c.repository ?? 'no repo listed'}
-  it gets    ${linux ? `this project only · no secrets · network: ${f.offline ? 'none' : 'yes'}` : 'NOT SANDBOXED (hazbox run is Linux-only for now)'}
+  it gets    ${boxed ? `this project only · no secrets · network: ${f.offline ? 'none' : 'yes'}` : `NOT SANDBOXED (hazbox runs commands on Linux and macOS only)`}
 ${c.warnings.length ? c.warnings.map(x => `  ⚠ ${x}`).join('\n') : '  no warnings'}
 
 `)
-  if (!linux) return 0
+  if (!boxed) return 0
   if (!f.yes) {
     if (!process.stdin.isTTY) throw new HazboxError('not a terminal; pass -y to run')
     const rl = readline.createInterface({ input: process.stdin, output: process.stderr })

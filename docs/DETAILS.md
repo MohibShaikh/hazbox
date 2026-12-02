@@ -94,18 +94,42 @@ Read these before you trust it.
 - **`--git-write` makes the git dir writable.** Hooks and config stay read-only, but code inside can add a file like `.git/commondir` that points host git at another config. The next `hazbox` run refuses to start if it finds one, but git commands you run before that will follow it. Use `--git-write` for agents you'd let commit anyway.
 - **The box can read your npm cache and pnpm store** (`~/.npm/_cacache`, `~/.local/share/pnpm/store`), which hold every package you've installed, including private ones from other projects. It can't change them. Nothing else in `~/.npm` is visible.
 - **Anything you pass with `--env` is visible to all code in the project.** That includes code an earlier run left in `node_modules` or in the project's box home, which persists between runs so caches stay warm.
-- **`hazbox <command>` needs Linux and bubblewrap.** macOS support is in progress. On macOS, `hazbox check` works and `hazbox <command>` refuses to run instead of running unprotected.
+- **On macOS the box is weaker than on Linux.** [The differences are listed below.](#macos)
 - **The rest of the system is readable**, read-only: `/usr`, `/etc`, `/opt`, `/var/lib` and the like, as for any program you run. Your home, `/tmp`, `/run` and mounted drives are not.
 - **bubblewrap before 0.12 has CVE-2026-87766**: while setting up mounts, it follows symlinks in folders the box can write and can create empty files outside the box. hazbox removes any symlink on the way to a mount point before starting bwrap, which a test checks, but a box of the same project running at that moment could plant one again in between. Upgrade to bwrap 0.12 when your distribution has it; Ubuntu 26.04's 0.11.1-1ubuntu0.3 dropped its fix for this.
 - **It is not a VM.** A kernel exploit escapes it, as it escapes every container-style sandbox.
 - **`hazbox check` looks for Docker only at its standard socket paths.**
 
+## macOS
+
+On macOS, hazbox uses the sandbox built into the system (`sandbox-exec`), so there's nothing to install. The kernel checks every file open, socket connect and system service lookup against a profile hazbox writes for the project. It checks the real path after symlinks, so a symlink in the project can't point the box at your home.
+
+What it blocks, each with a test that runs on GitHub's macOS 14 and current macOS machines:
+
+- **Your home, other users' homes, mounted drives and the shared temp folders.** The box gets its own home and temp folder per project, as on Linux.
+- **Writes anywhere except the project and the box's own home.** Toolchains in your home (nvm, `~/.cargo/bin` and the like) run but can't be changed.
+- **The keychain, the clipboard, and starting programs outside the box** with `open` or Apple Events.
+- **Unix sockets** (ssh-agent, Docker) and **your localhost**, except ports you pass with `--localhost`.
+- **Signals to your other processes**, secret env vars, `.git` writes (`--git-write` works as on Linux).
+
+Where it's weaker than Linux:
+
+- **File and folder names in your home are visible**, along with sizes and dates. Contents aren't. Programs need the names to find their way to the project.
+- **A server on your machine that listens on all interfaces is reachable** through your machine's network address. macOS can block only localhost by address; on Linux, pasta blocks every address of the machine.
+- **Your other processes are visible** (`ps`), though the box can't signal them. Their env vars stay private, as macOS keeps them from other programs anyway.
+- **Typing into your terminal isn't blocked.** On Linux a seccomp filter stops it; macOS has no equivalent hazbox can use.
+- **The box doesn't read your npm cache.** Its npm cache starts empty in each project's box home, so the first install there downloads everything.
+- **Agents don't get your instructions and skills** (`~/.claude/CLAUDE.md` and the rest); Linux mounts them read-only. Logging an agent in inside the box is untested on macOS.
+- **Apple has marked `sandbox-exec` deprecated** for years. It still ships in current macOS and the tests run on every change, but Apple could change it.
+
 ## Install
 
 ```sh
 npm i -g hazbox                      # or use npx hazbox ...
-sudo apt install bubblewrap passt    # Debian/Ubuntu; dnf/pacman have both too
+sudo apt install bubblewrap passt    # Linux: Debian/Ubuntu; dnf/pacman have both too
 ```
+
+On macOS, `npm i -g hazbox` is all you need.
 
 passt is optional but recommended: without it, code in the box can reach services on your localhost.
 
