@@ -4,7 +4,7 @@ Everything the [README](../README.md) leaves out: what exactly the box blocks an
 
 ## See your exposure first
 
-`npx hazbox check` lists what code running in your terminal can reach right now. It prints names only, never contents. Its only network call is one empty `HEAD` request to example.com, to see whether the network is reachable. On the machine I built this on it found 28 things, among them the SSH keys behind the ssh-agent, Docker, both D-Bus buses, 55 other daemon sockets (on 2026-12-01), and Claude, Codex and GitHub logins.
+`npx hazbox check` lists what code running in your terminal can reach right now. It prints names only, never contents. Its only network test opens a connection to example.com and to 1.1.1.1 and sends nothing. On the machine I built this on it found 28 things on 2026-12-01, among them the SSH keys behind the ssh-agent, Docker, both D-Bus buses, 55 other daemon sockets (on 2026-12-01), and Claude, Codex and GitHub logins.
 
 ## What the box blocks
 
@@ -37,12 +37,12 @@ Every row is backed by a test in `test/box.test.mjs`, which plants fake secrets 
 
 ## Compared with other sandboxes
 
-Measured with `scripts/compare.sh` on Ubuntu 26.04, kernel 7.0, 2026-12-01. Run it on your machine to check.
+Measured with `scripts/compare.sh` on Ubuntu 26.04, kernel 7.0: the first two rows on 2026-12-02, nono and srt on 2026-12-01. Run it on your machine to check.
 
 | | exposed |
 |---|---|
-| no sandbox | 28 |
-| **hazbox 1.0.0** | **1** (outbound network) |
+| no sandbox | 29 |
+| **hazbox 1.1.0** | **0** (the network reaches only the allowed sites) |
 | nono 0.82.0, `run --allow . --read <node>` | 6: secret env vars, ssh-agent, Docker, D-Bus session, D-Bus system bus, network |
 | srt 0.0.83 (Anthropic sandbox-runtime), default settings | did not start. Ubuntu's AppArmor user-namespace restriction blocks its seccomp helper |
 

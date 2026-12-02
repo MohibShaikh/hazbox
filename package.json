@@ -1,6 +1,6 @@
 {
   "name": "hazbox",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Run commands and coding agents where they can see your project and nothing else.",
   "repository": {
     "type": "git",
