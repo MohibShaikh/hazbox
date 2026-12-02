@@ -235,10 +235,17 @@ export async function check() {
   const sandboxedHome = process.env.HAZBOX === '1'
   add('reach', sandboxedHome ? 'write to home (throwaway per-project home)' : 'write to your home (persistence, e.g. shell rc)', homeWrite && !sandboxedHome)
 
-  let netOk = false
-  try { await fetch('https://example.com', { method: 'HEAD', signal: AbortSignal.timeout(4000) }); netOk = true } catch {}
+  // A direct connection, the way code that ignores proxy settings would try.
+  const direct = h => new Promise(resolve => {
+    const s = net.connect({ host: h, port: 443 })
+    const done = v => { s.destroy(); resolve(v) }
+    s.on('connect', () => done(true))
+    s.on('error', () => done(false))
+    setTimeout(() => done(false), 4000)
+  })
+  const netOk = (await direct('example.com')) || (await direct('1.1.1.1'))
   // Inside hazbox with its proxy, the test above is blocked; say what's left.
-  const limited = sandboxedHome && !netOk && /^http:\/\/127\.0\.0\.1:\d+$/.test(process.env.HTTPS_PROXY ?? '')
+  const limited = sandboxedHome && !netOk && process.env.HAZBOX_NET === 'allowed'
   add('network', limited ? 'outbound internet: only the allowed sites (an account there can still carry data out)' : 'outbound internet (send data out)', netOk)
   if (limited) items.at(-1).limited = true
 
@@ -262,7 +269,7 @@ export async function main(args) {
   console.log(`  ${green('blocked')}  ${hiddenFiles} other secret locations (not readable or not present)`)
   console.log(`\n  ${r.exposed} exposed.`)
   if (r.exposed && !r.sandboxed) console.log(`  Run your commands as \`hazbox <command>\` to hide all of this.${LINUX || MAC ? '' : ' (Linux and macOS only.)'}`)
-  console.log('  Nothing was sent anywhere; the network test only contacts example.com.\n')
+  console.log('  Nothing was sent anywhere; the network test only opens a connection to example.com and 1.1.1.1.\n')
   // Whether `hazbox <command>` can keep the box off your localhost here.
   if (LINUX && !r.sandboxed) {
     const advice = (await import('./run.mjs')).networkAdvice()

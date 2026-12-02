@@ -26,7 +26,8 @@ import {
 
 const SANDBOX_EXEC = '/usr/bin/sandbox-exec'
 // Toolchains that live in your macOS home, on top of the shared list.
-const MAC_TOOL_DIRS = ['Library/pnpm', '.bun']
+// hostedtoolcache: GitHub Actions' toolchains on macOS runners.
+const MAC_TOOL_DIRS = ['Library/pnpm', '.bun', 'hostedtoolcache']
 // Mach services that hand out secrets or start programs outside the box.
 const MACH_DENY = [
   'com.apple.SecurityServer', 'com.apple.securityd.xpc', 'com.apple.security.agent', 'com.apple.security.keychain-circle-notification',
@@ -39,7 +40,7 @@ const MACH_DENY = [
   'com.apple.cfprefsd.agent', 'com.apple.cfprefsd.daemon',
 ]
 // Spotlight answers queries about files the box can't read.
-const MACH_DENY_REGEX = ['^com\\.apple\\.metadata\\.']
+const MACH_DENY_REGEX = ['^com\\.apple\\.(metadata|spotlight|corespotlight)\\.']
 
 // A string in a sandbox profile.
 const q = s => `"${s.replace(/[\\"]/g, c => '\\' + c)}"`
@@ -118,16 +119,19 @@ export async function runMac(cmd, opts = {}) {
 
   // Toolchains in your home are readable, never writable.
   const readOnly = []
-  const nodeRoot = fs.realpathSync(path.dirname(path.dirname(process.execPath)))
-  if (within(nodeRoot, HOME) || within(nodeRoot, '/private') || within(nodeRoot, '/Users')) readOnly.push(nodeRoot)
   const bins = [path.dirname(process.execPath)]
   const toolDirs = [...TOOL_DIRS, ...MAC_TOOL_DIRS].map(d => path.join(HOME, d)).filter(p => fs.existsSync(p)).map(p => fs.realpathSync(p))
   readOnly.push(...toolDirs)
+  // The node running hazbox: inside a toolchain dir it's covered above; a
+  // loose binary elsewhere in a hidden folder gets the binary alone, never
+  // the folder around it (for ~/bin/node that would be your home).
+  const execReal = fs.realpathSync(process.execPath)
+  if (!toolDirs.some(d => within(execReal, d)) && [HOME, '/Users', '/private'].some(d => within(execReal, d))) readOnly.push(execReal)
   for (const p of (env.PATH || '').split(':')) {
-    if (!p || bins.includes(p)) continue
+    if (!p || !path.isAbsolute(p) || bins.includes(p)) continue
     let rp = p
     try { rp = fs.realpathSync(p) } catch {}
-    const tool = toolDirs.some(d => within(rp, d)) || within(rp, nodeRoot)
+    const tool = toolDirs.some(d => within(rp, d)) || rp === path.dirname(execReal)
     if (!tool && (within(rp, HOME) || within(rp, '/Users') || within(rp, '/private/tmp') || within(rp, '/private/var'))) continue
     bins.push(p)
   }
@@ -160,7 +164,8 @@ exit $s
   const profileFile = path.join(state, `sandbox.${process.pid}.sb`)
   fs.writeFileSync(profileFile, profile)
 
-  const boxEnv = { HOME: fakeHome, TMPDIR: fakeTmp + '/', PATH: bins.join(':'), HAZBOX: '1' }
+  // HAZBOX_NET tells `hazbox check` inside which network the box has.
+  const boxEnv = { HOME: fakeHome, TMPDIR: fakeTmp + '/', PATH: bins.join(':'), HAZBOX: '1', HAZBOX_NET: opts.offline ? 'none' : proxy ? 'allowed' : 'open' }
   for (const k of [...ENV_ALLOW, ...(opts.extraEnv ?? [])]) if (env[k] != null) boxEnv[k] = env[k]
   if (proxy) Object.assign(boxEnv, proxyEnv(proxy.port, bins, boxEnv.NODE_OPTIONS))
   if (!(opts.extraEnv ?? []).includes('NPM_CONFIG_UPDATE_NOTIFIER')) boxEnv.NPM_CONFIG_UPDATE_NOTIFIER = 'false'
@@ -195,11 +200,18 @@ exit $s
     const killAll = () => { try { process.kill(-child.pid, 'SIGKILL') } catch {} }
     process.on('exit', killAll)
     const done = code => { killAll(); dog.kill(); proxy?.close(); fs.rmSync(profileFile, { force: true }); resolve(code) }
-    let forwarded = null
-    const fwd = sig => { if (sig !== 'SIGWINCH') forwarded = sig; try { process.kill(-child.pid, sig) } catch {} }
+    let forwarded = null, exited = false
+    // As on Linux: if the command ignores the signal, the box goes 5 s later.
+    const fwd = sig => {
+      try { process.kill(-child.pid, sig) } catch {}
+      if (sig === 'SIGWINCH') return
+      forwarded = sig
+      setTimeout(() => { if (!exited) killAll() }, 5000).unref()
+    }
     for (const sig of ['SIGINT', 'SIGQUIT', 'SIGTERM', 'SIGHUP', 'SIGWINCH']) process.on(sig, () => fwd(sig))
     child.on('error', e => { console.error(`hazbox: ${e.message}`); done(127) })
     child.on('exit', (code, sig) => {
+      exited = true
       sig ??= code === 0 ? forwarded : null
       done(sig ? 128 + (os.constants.signals[sig] ?? 1) : code)
     })

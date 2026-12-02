@@ -166,8 +166,15 @@ export function buildArgs({ cwd = process.cwd(), offline = false, extraEnv = [],
   // Normally root-only; hide them in case the host's permissions are wrong.
   for (const f of ['/etc/shadow', '/etc/gshadow', '/etc/shadow-', '/etc/gshadow-']) if (fs.existsSync(f)) a.push('--ro-bind', '/dev/null', f)
 
+  // The node running hazbox, when the box can't see it otherwise: its whole
+  // install (npm included) if it sits in a toolchain dir, else the binary
+  // alone. Never the folder around a loose binary: for ~/bin/node that
+  // would be your home.
   const nodeRoot = path.dirname(path.dirname(process.execPath))
-  if (within(nodeRoot, '/home') || within(nodeRoot, '/tmp') || within(nodeRoot, '/run') || within(nodeRoot, '/var/tmp')) a.push('--ro-bind', nodeRoot, nodeRoot)
+  if ([HOME, '/home', '/tmp', '/run', '/var/tmp'].some(d => within(process.execPath, d))) {
+    if (TOOL_DIRS.some(d => within(nodeRoot, path.join(HOME, d)) && nodeRoot !== path.join(HOME, d))) a.push('--ro-bind', nodeRoot, nodeRoot)
+    else a.push('--ro-bind', process.execPath, process.execPath)
+  }
   const bins = [path.dirname(process.execPath)]
   for (const d of TOOL_DIRS) {
     const p = path.join(HOME, d)
@@ -198,7 +205,8 @@ export function buildArgs({ cwd = process.cwd(), offline = false, extraEnv = [],
   // Keep PATH entries that are visible inside: system dirs and the toolchain
   // dirs above. Drop per-shell dirs under /run and anything else in $HOME.
   for (const p of (env.PATH || '').split(':')) {
-    if (!p || bins.includes(p)) continue
+    // A relative entry (bin, .) names a folder in the project.
+    if (!p || !path.isAbsolute(p) || bins.includes(p)) continue
     const tool = TOOL_DIRS.some(d => within(p, path.join(HOME, d)))
     if (!tool && (within(p, HOME) || within(p, '/run') || within(p, '/tmp') || within(p, '/var/tmp'))) continue
     bins.push(p)
@@ -506,8 +514,10 @@ export async function run(cmd, opts = {}) {
   if (!opts.offline && !opts.openNet) {
     try { proxy = await startProxy({ allow: [...DEFAULT_ALLOW, ...userAllow(), ...(opts.allow ?? [])], onBlock: blockReporter() }) } catch (e) { claim?.release(); reg.release(); throw e }
     Object.assign(boxEnv, proxyEnv(proxy.port, boxEnv.PATH.split(':').filter(d => !d.startsWith('/run/')), boxEnv.NODE_OPTIONS))
-    if (!pasta) noticeOnce('no-netlimit', `hazbox: without pasta, the box's network can't be limited to the allowed domains; only programs that use the proxy settings are limited. ${info.pastaError ? '`hazbox check` shows how to fix pasta here.' : NO_PASST.split('\n')[1] ?? ''}`)
+    if (!pasta) console.error(`hazbox: without pasta, the box's network can't be limited to the allowed sites; only programs that use the proxy settings are. ${info.pastaError ? '`hazbox check` shows how to fix pasta here.' : NO_PASST.split('\n')[1] ?? ''}`)
   }
+  // Which network the box has, for `hazbox check` inside.
+  boxEnv.HAZBOX_NET = opts.offline ? 'none' : !proxy ? 'open' : pasta ? 'allowed' : 'unenforced'
 
   // fd 3: the seccomp filter, which bwrap reads before running cmd.
   // Every other fd this process inherited (from a terminal multiplexer, an
@@ -781,6 +791,13 @@ function probePasta(pastaBin, bwrap) {
 }
 
 const NO_PASST = 'Code in the box can reach services listening on your localhost (databases, dev tools, local AI proxies).\nInstall passt to close that: sudo apt install passt   (dnf/pacman: passt)'
+// Whether the box's network is limited to the allowed sites here (macOS
+// always; Linux when pasta works).
+export function netLimitEnforced() {
+  if (MAC) return true
+  try { const b = findBwrap(); return !!b && bwrapInfo(b).pasta } catch { return false }
+}
+
 // What hazbox tells you when the box shares your localhost.
 export function networkAdvice() {
   const pastaBin = findBin('pasta')

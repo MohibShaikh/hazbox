@@ -278,3 +278,24 @@ test('--git-write keeps commondir read-only too', { skip }, () => {
   assert.doesNotMatch(r.stdout, /WROTE/)
   assert.equal(fs.existsSync(path.join(proj, '.git/commondir')), false)
 })
+
+test('a node binary loose in your home does not expose your home', { skip }, () => {
+  const node = path.join(home, 'bin/node')
+  fs.mkdirSync(path.dirname(node), { recursive: true })
+  fs.copyFileSync(process.execPath, node)
+  fs.chmodSync(node, 0o755)
+  const r = spawnSync(node, [BIN, 'sh', '-c', `cat "${home}/.ssh/id_ed25519" "${home}/.npmrc" 2>&1; echo END`], { cwd: proj, env, encoding: 'utf8', timeout: 60e3 })
+  fs.rmSync(node)
+  assert.match(r.stdout, /END/, r.stderr)
+  assert.doesNotMatch(r.stdout, new RegExp(CANARY))
+})
+
+test('a command that ignores SIGTERM is killed 5 s later', { skip }, async () => {
+  const h = hzAsync(['sh', '-c', 'trap "" TERM; echo started; sleep 60'])
+  for (let i = 0; i < 100 && !/started/.test(h.out()); i++) await new Promise(r => setTimeout(r, 100))
+  const t0 = Date.now()
+  h.child.kill('SIGTERM')
+  const { status } = await h.done
+  assert.ok(Date.now() - t0 < 9000, `took ${Date.now() - t0} ms`)
+  assert.notEqual(status, 0)
+})

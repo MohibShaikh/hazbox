@@ -8,7 +8,6 @@ import net from 'node:net'
 import dns from 'node:dns'
 import http from 'node:http'
 import path from 'node:path'
-import { spawnSync } from 'node:child_process'
 
 // Allowed by default: where packages, code and agent replies come from. A
 // leading dot also allows every subdomain.
@@ -54,12 +53,18 @@ export function allowed(host, list) {
 // Addresses on this machine or its networks. An allowed name that resolves to
 // one (DNS rebinding, a typo-squatted entry) mustn't reach your localhost or
 // LAN through the proxy, which runs outside the box.
+const LOCAL6 = new net.BlockList()
+// Anything outside global unicast (2000::/3), and inside it: 6to4 (2002::/16,
+// which carries an IPv4 address), Teredo and documentation ranges. NAT64
+// (64:ff9b::/96) reaches IPv4 through a gateway; IPv4-mapped is decoded below.
+for (const [a, n] of [['::', 3], ['4000::', 2], ['8000::', 1], ['2002::', 16], ['2001::', 32], ['2001:db8::', 32]]) LOCAL6.addSubnet(a, n, 'ipv6')
 export function localAddress(ip) {
   if (net.isIPv6(ip)) {
     const v = ip.toLowerCase()
-    const m = v.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/)
-    if (m) return localAddress(m[1])
-    return v === '::' || v === '::1' || /^f[cd]/.test(v) || /^fe[89ab]/.test(v) || /^ff/.test(v)
+    // IPv4-mapped, dotted or hex (::ffff:7f00:1): judge the IPv4 address.
+    const m = v.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/) ?? v.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/)
+    if (m) return localAddress(m[2] ? [parseInt(m[1], 16) >> 8, parseInt(m[1], 16) & 255, parseInt(m[2], 16) >> 8, parseInt(m[2], 16) & 255].join('.') : m[1])
+    return LOCAL6.check(v, 'ipv6')
   }
   const [a, b] = ip.split('.').map(Number)
   return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
@@ -110,8 +115,10 @@ export function startProxy({ allow, onBlock = () => {} }) {
     let ip
     try { ip = await resolve(host) } catch {}
     if (!ip) return deny(sock, host, port, `${host} doesn't resolve to a public address`)
-    const up = net.connect(port, ip)
+    const up = net.connect({ port, host: ip, timeout: 30e3 })
+    up.once('timeout', () => { if (up.connecting) { up.destroy(); sock.destroy() } })
     up.on('connect', () => {
+      up.setTimeout(0)
       sock.write('HTTP/1.1 200 Connection Established\r\n\r\n')
       if (head?.length) up.write(head)
       up.pipe(sock)
@@ -121,6 +128,11 @@ export function startProxy({ allow, onBlock = () => {} }) {
     sock.on('close', () => up.destroy())
   })
   server.on('clientError', (e, sock) => sock.destroy())
+  // A hostile box can open connections and never finish them.
+  server.maxConnections = 512
+  server.headersTimeout = 30e3
+  server.requestTimeout = 0
+  server.keepAliveTimeout = 5e3
   return new Promise((resolveP, reject) => {
     server.once('error', reject)
     server.listen(0, '127.0.0.1', () => resolveP({ port: server.address().port, close: () => server.close() }))
@@ -132,7 +144,8 @@ export function startProxy({ allow, onBlock = () => {} }) {
 // 22.21+ and 24+), which also prints an "experimental" warning from every
 // Node process unless switched off. Node before 20.11 refuses to start with
 // that switch, so it's set only when the box's node (first on its PATH) is
-// new enough.
+// the node hazbox runs on, whose version is known. hazbox never runs a node
+// found on the box's PATH: a project can plant one there.
 export function proxyEnv(port, bins = [], nodeOptions = '') {
   const url = `http://127.0.0.1:${port}`
   const env = {
@@ -141,9 +154,8 @@ export function proxyEnv(port, bins = [], nodeOptions = '') {
     npm_config_proxy: url, npm_config_https_proxy: url, NODE_USE_ENV_PROXY: '1',
   }
   const node = bins.map(d => path.join(d, 'node')).find(p => fs.existsSync(p))
-  // Usually the box runs the node hazbox runs on; ask any other one.
   const same = node && (() => { try { return fs.realpathSync(node) === fs.realpathSync(process.execPath) } catch { return false } })()
-  const v = node && (same ? process.version : spawnSync(node, ['-v'], { encoding: 'utf8', env: {}, timeout: 5000 }).stdout)?.match(/^v(\d+)\.(\d+)/)
+  const v = same && process.version.match(/^v(\d+)\.(\d+)/)
   if (v && (+v[1] > 20 || (+v[1] === 20 && +v[2] >= 11))) env.NODE_OPTIONS = `${nodeOptions} --disable-warning=UNDICI-EHPA`.trim()
   return env
 }
@@ -154,6 +166,8 @@ export function blockReporter() {
   return (host, port, why) => {
     const key = `${host}:${port}`
     if (seen.has(key)) return
+    // Past 50 sites, say so once and stop printing.
+    if (seen.size >= 50) { if (seen.size === 50) { seen.add(''); process.stderr.write('hazbox: blocked more than 50 sites; not listing more.\n') } return }
     seen.add(key)
     const hint = why.includes('allowed list') ? ` To allow it: hazbox --allow ${host} <command>, or add it to ~/.config/hazbox/allow.` : ''
     process.stderr.write(`hazbox: blocked a connection to ${host}:${port}: ${why}.${hint}\n`)

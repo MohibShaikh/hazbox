@@ -181,8 +181,8 @@ test('the project stays clean: hazbox adds no files', { timeout: 180e3, skip }, 
 
 test('toolchains are read-only inside', { timeout: 180e3, skip }, () => {
   const nodeBin = path.dirname(process.execPath)
-  const r = hz(['sh', '-c', `touch "${nodeBin}/hazbox-pwn" 2>/dev/null && echo wrote || echo blocked`])
-  assert.equal(r.stdout.trim(), 'blocked')
+  hz(['sh', '-c', `touch "${nodeBin}/hazbox-pwn"`])
+  assert.equal(fs.existsSync(`${nodeBin}/hazbox-pwn`), false, 'the real toolchain folder is unchanged')
 })
 
 test('exit codes and signals pass through', { timeout: 180e3, skip }, () => {
@@ -731,7 +731,10 @@ test('without a working pasta, hazbox says once that localhost is reachable', { 
     const first = hz(['true'])
     assert.match(first.stderr, /can reach services listening on your localhost.*\n.*apt install passt/)
     const second = hz(['true'])
-    assert.equal(second.stderr, '', 'only once')
+    assert.doesNotMatch(second.stderr, /can reach services listening on your localhost/, 'the localhost notice shows once')
+    // That the allowlist isn't enforced is said on every run.
+    assert.match(second.stderr, /can't be limited to the allowed sites/)
+    assert.match(hz(['--open-net', 'true']).stderr, /^$/)
   } finally { fs.writeFileSync(info, saved) }
 })
 
@@ -910,4 +913,39 @@ test('check counts common secret env names; hazbox state is private to you', { t
   for (const d of [path.join(home, '.local/share/hazbox'), stateOf(proj), path.join(stateOf(proj), 'home')]) {
     assert.equal(fs.statSync(d).mode & 0o077, 0, `${d} must not be open to other users`)
   }
+})
+
+test('a node planted in the project is never run outside the box, and relative PATH entries are dropped', { timeout: 180e3, skip }, () => {
+  const mark = path.join(tmp, 'planted-node-ran')
+  fs.mkdirSync(path.join(proj, 'bin'), { recursive: true })
+  fs.writeFileSync(path.join(proj, 'bin/node'), `#!/bin/sh\ntouch ${mark}\necho planted\n`, { mode: 0o755 })
+  try {
+    const r = hz(['sh', '-c', 'echo "$PATH"'], proj, { PATH: `bin:.:${process.env.PATH}` })
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(fs.existsSync(mark), false, 'the planted node ran outside the box')
+    assert.doesNotMatch(`:${r.stdout.trim()}:`, /:(bin|\.):/)
+  } finally { fs.rmSync(path.join(proj, 'bin'), { recursive: true, force: true }); fs.rmSync(mark, { force: true }) }
+})
+
+test('a node binary loose in your home does not expose your home', { timeout: 180e3, skip }, () => {
+  for (const dir of ['bin', '.local/bin']) {
+    const node = path.join(home, dir, 'node')
+    fs.mkdirSync(path.dirname(node), { recursive: true })
+    fs.copyFileSync(process.execPath, node)
+    fs.chmodSync(node, 0o755)
+    const r = spawnSync(node, [BIN, 'sh', '-c', `cat "${home}/.ssh/id_ed25519" "${home}/.npmrc" 2>&1; ls -A "${home}/.local/share" 2>&1; echo END`], { cwd: proj, env, encoding: 'utf8', timeout: 60e3 })
+    fs.rmSync(node)
+    assert.match(r.stdout, /END/, r.stderr)
+    assert.doesNotMatch(r.stdout, new RegExp(CANARY), `with node at ~/${dir}/node`)
+    assert.doesNotMatch(r.stdout, /^hazbox$/m, `~/.local/share is hidden with node at ~/${dir}/node`)
+  }
+})
+
+test('check inside says what the network is: limited by default, open with --open-net', { timeout: 180e3, skip: skip || (!hasPastaBin ? 'needs pasta (passt)' : process.env.HAZBOX_NO_NET ? 'no network' : false) }, () => {
+  const net = r => r.json.items.find(i => i.group === 'network')
+  const d = checkInside()
+  assert.equal(net(d).exposed, false)
+  assert.equal(net(d).limited, true, JSON.stringify(net(d)))
+  const o = hz(['--open-net', 'node', path.join(proj, '.probe/run-check.mjs')])
+  assert.equal(net({ json: JSON.parse(o.stdout) }).exposed, true)
 })

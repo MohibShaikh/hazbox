@@ -2,7 +2,7 @@
 // then runs that exact version inside the box.
 import readline from 'node:readline/promises'
 import os from 'node:os'
-import { run as runBox, findProject, HazboxError } from './run.mjs'
+import { run as runBox, findProject, HazboxError, netLimitEnforced } from './run.mjs'
 
 const DAY = 86400e3
 
@@ -111,7 +111,7 @@ export async function main(argv, run = {}) {
   published  ${c.published ?? '?'}${c.ageDays !== null ? ` (${c.ageDays}d ago)` : ''} by ${c.publisher ?? '?'}
   usage      ${c.weeklyDownloads?.toLocaleString('en-US') ?? '?'} downloads/week · ${size(c.unpackedSize)} · ${c.dependencies} deps
   source     ${src} · ${c.repository ?? 'no repo listed'}
-  it gets    ${boxed ? `this project only · no secrets · network: ${f.offline ? 'none' : run.openNet ? 'all' : 'allowed sites only'}` : `NOT SANDBOXED (hazbox runs commands on Linux and macOS only)`}
+  it gets    ${boxed ? `this project only · no secrets · network: ${f.offline ? 'none' : run.openNet ? 'all' : netLimitEnforced() ? 'allowed sites only' : 'all (allowlist not enforced: pasta is missing or broken)'}` : `NOT SANDBOXED (hazbox runs commands on Linux and macOS only)`}
 ${c.warnings.length ? c.warnings.map(x => `  ⚠ ${x}`).join('\n') : '  no warnings'}
 
 `)
