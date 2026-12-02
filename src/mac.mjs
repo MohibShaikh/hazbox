@@ -40,9 +40,10 @@ const q = s => `"${s.replace(/[\\"]/g, c => '\\' + c)}"`
 const sub = p => `(subpath ${q(p)})`
 const lit = p => `(literal ${q(p)})`
 
-// How the kernel combines rules: a rule without a filter sets the default
-// for its operation, and when filtered rules disagree, deny wins over allow
-// whatever their order. So every deny below names its own exceptions.
+// For file rules, a rule without a filter sets the default for its
+// operation, and when filtered rules disagree, deny wins over allow whatever
+// their order (measured on macOS 15). So each file deny names its own
+// exceptions.
 const not = paths => paths.map(p => `(require-not ${sub(p)})`).join(' ')
 
 export function macProfile({ home, project, fakeHome, fakeTmp, readOnly = [], git = null, gitWrite = false, offline = false, localPorts = [] }) {
@@ -79,10 +80,13 @@ export function macProfile({ home, project, fakeHome, fakeTmp, readOnly = [], gi
   }
   // Network: the internet, not your localhost or unix sockets (ssh-agent,
   // Docker), except the DNS resolver.
+  // Network rules follow order (the last match wins), unlike the file
+  // rules above; the exceptions come last.
   if (offline) L.push('(deny network-outbound)')
   else {
-    L.push(`(deny network-outbound (require-all (remote ip "localhost:*") ${localPorts.map(p => `(require-not (remote ip "localhost:${p}"))`).join(' ')}))`)
-    L.push(`(deny network-outbound (require-all (remote unix-socket) (require-not (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))))`)
+    L.push('(deny network-outbound (remote ip "localhost:*"))', '(deny network-outbound (remote unix-socket))')
+    L.push('(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))')
+    for (const p of localPorts) L.push(`(allow network-outbound (remote ip "localhost:${p}"))`)
   }
   L.push(`(deny mach-lookup ${MACH_DENY.map(n => `(global-name ${q(n)})`).join(' ')})`)
   L.push('(deny appleevent-send)')
