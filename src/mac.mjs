@@ -40,44 +40,49 @@ const q = s => `"${s.replace(/[\\"]/g, c => '\\' + c)}"`
 const sub = p => `(subpath ${q(p)})`
 const lit = p => `(literal ${q(p)})`
 
+// How the kernel combines rules: a rule without a filter sets the default
+// for its operation, and when filtered rules disagree, deny wins over allow
+// whatever their order. So every deny below names its own exceptions.
+const not = paths => paths.map(p => `(require-not ${sub(p)})`).join(' ')
+
 export function macProfile({ home, project, fakeHome, fakeTmp, readOnly = [], git = null, gitWrite = false, offline = false, localPorts = [] }) {
   const L = ['(version 1)', '(allow default)']
   // Reading: names and sizes everywhere (tools resolve paths through your
-  // home), contents nowhere private, then the box's own folders back.
-  L.push(`(deny file-read-data file-read-xattr ${[home, '/Users', '/Volumes', '/private/tmp', '/private/var/tmp', '/private/var/folders', '/Library/Keychains'].map(sub).join(' ')})`)
-  L.push(`(allow file-read* ${[project, fakeHome, fakeTmp, ...readOnly].map(sub).join(' ')})`)
+  // home), contents nowhere private except the box's own folders.
+  const privateRoots = [home, '/Users', '/Volumes', '/private/tmp', '/private/var/tmp', '/private/var/folders', '/Library/Keychains']
+  L.push(`(deny file-read-data file-read-xattr (require-all (require-any ${privateRoots.map(sub).join(' ')}) ${not([project, fakeHome, fakeTmp, ...readOnly])}))`)
   // Writing: only the project and the box's own home and tmp.
+  const writable = [project, fakeHome, fakeTmp]
+  // Git dirs outside the project (a worktree's main repo) are writable
+  // with --git-write.
+  if (git && gitWrite) writable.push(...git.dirs.filter(g => !within(g, project)))
   L.push('(deny file-write*)')
-  L.push(`(allow file-write* ${[project, fakeHome, fakeTmp].map(sub).join(' ')} ${['/dev/null', '/dev/zero', '/dev/dtracehelper', '/dev/ptmx'].map(lit).join(' ')} (regex #"^/dev/tty") (regex #"^/dev/fd/"))`)
+  L.push(`(allow file-write* ${writable.map(sub).join(' ')} ${['/dev/null', '/dev/zero', '/dev/dtracehelper', '/dev/ptmx'].map(lit).join(' ')} (regex #"^/dev/tty") (regex #"^/dev/fd/"))`)
   if (git) {
     const { dotgit, dirs } = git
     if (!gitWrite) {
       L.push(`(deny file-write* ${lit(dotgit)} ${[dotgit, ...dirs].map(sub).join(' ')})`)
     } else {
-      // Git dirs outside the project (a worktree's main repo) become
-      // writable; what git runs or reads as settings stays read-only, and
-      // .git itself can't be renamed or replaced.
-      const outside = dirs.filter(g => !within(g, project))
-      if (outside.length) L.push(`(allow file-write* ${outside.map(sub).join(' ')})`)
+      // What git runs or reads as settings stays read-only, and .git itself
+      // can't be renamed or replaced. A worktree's own git dir sits in the
+      // main repo's worktrees/ folder and stays writable.
+      const own = dirs.find(x => dirs.some(g => g !== x && within(x, path.join(g, 'worktrees'))))
       const deny = [lit(dotgit)]
       for (const g of dirs) {
-        deny.push(sub(path.join(g, 'hooks')), lit(path.join(g, 'config')), lit(path.join(g, 'config.worktree')), sub(path.join(g, 'modules')), sub(path.join(g, 'worktrees')))
+        deny.push(sub(path.join(g, 'hooks')), lit(path.join(g, 'config')), lit(path.join(g, 'config.worktree')), sub(path.join(g, 'modules')))
         if (g !== dotgit) deny.push(lit(g))
+        if (g !== own) deny.push(`(require-all ${sub(path.join(g, 'worktrees'))} ${own ? not([own]) : ''})`)
       }
+      if (own) deny.push(sub(path.join(own, 'hooks')), lit(path.join(own, 'config')), lit(path.join(own, 'config.worktree')))
       L.push(`(deny file-write* ${deny.join(' ')})`)
-      // A worktree's own git dir sits in the main repo's worktrees/ folder.
-      const own = dirs.find(x => dirs.some(g => g !== x && within(x, path.join(g, 'worktrees'))))
-      if (own) L.push(`(allow file-write* ${sub(own)})`, `(deny file-write* ${sub(path.join(own, 'hooks'))} ${lit(path.join(own, 'config'))} ${lit(path.join(own, 'config.worktree'))})`)
     }
   }
   // Network: the internet, not your localhost or unix sockets (ssh-agent,
   // Docker), except the DNS resolver.
   if (offline) L.push('(deny network-outbound)')
   else {
-    L.push('(deny network-outbound (remote ip "localhost:*"))')
-    for (const p of localPorts) L.push(`(allow network-outbound (remote ip "localhost:${p}"))`)
-    L.push('(deny network-outbound (remote unix-socket))')
-    L.push(`(allow network-outbound (remote unix-socket ${['/private/var/run/mDNSResponder'].map(p => `(path-literal ${q(p)})`).join(' ')}))`)
+    L.push(`(deny network-outbound (require-all (remote ip "localhost:*") ${localPorts.map(p => `(require-not (remote ip "localhost:${p}"))`).join(' ')}))`)
+    L.push(`(deny network-outbound (require-all (remote unix-socket) (require-not (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))))`)
   }
   L.push(`(deny mach-lookup ${MACH_DENY.map(n => `(global-name ${q(n)})`).join(' ')})`)
   L.push('(deny appleevent-send)')

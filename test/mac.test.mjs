@@ -159,7 +159,7 @@ test('keychain, clipboard and starting apps outside the box are blocked', { skip
   sec('unlock-keychain', '-p', 'pw', kc)
   assert.equal(sec('add-generic-password', '-s', 'hazbox-test', '-a', 'a', '-w', CANARY, kc).status, 0)
   assert.match(sec('find-generic-password', '-s', 'hazbox-test', '-w', kc).stdout, new RegExp(CANARY), 'control: readable outside')
-  const r = hz(['sh', '-c', `security find-generic-password -s hazbox-test -w "${kc}" 2>&1; pbpaste 2>&1; open -a Calculator 2>&1; echo open=$?; osascript -e 'tell application "Finder" to get name' 2>&1; echo END`])
+  const r = hz(['sh', '-c', `security find-generic-password -s hazbox-test -w "${kc}" 2>&1; pbpaste 2>&1; open -a Calculator 2>&1; echo open=$?; perl -e 'alarm 10; exec @ARGV' osascript -e 'tell application "Finder" to get name' 2>&1; echo END`])
   sec('delete-keychain', kc)
   assert.match(r.stdout, /END/)
   assert.doesNotMatch(r.stdout, new RegExp(CANARY))
