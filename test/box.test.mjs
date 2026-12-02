@@ -348,7 +348,7 @@ test('--offline also cuts localhost and abstract sockets', { timeout: 180e3, ski
   assert.deepEqual(off, { tcp: 'closed', abstract: 'closed' })
 })
 
-test('pasta: the internet works, your localhost and this machine\'s other addresses do not', { timeout: 180e3, skip: skip || (!hasPastaBin ? 'needs pasta (passt)' : false) }, async () => {
+test('pasta, --open-net: the internet works, your localhost and this machine\'s other addresses do not', { timeout: 180e3, skip: skip || (!hasPastaBin ? 'needs pasta (passt)' : false) }, async () => {
   hz(['true'])
   const info = JSON.parse(fs.readFileSync(path.join(home, '.local/share/hazbox/bwrap.json'), 'utf8'))
   assert.ok(pastaOn(), `pasta is installed, so hazbox must use it. It said: ${info.pastaError} (features ${JSON.stringify(info.pastaFeat)})`)
@@ -357,13 +357,32 @@ test('pasta: the internet works, your localhost and this machine\'s other addres
   const addrs = Object.values(os.networkInterfaces()).flat().filter(i => i.family === 'IPv4' && !i.internal).map(i => i.address)
   const targets = ['127.0.0.1', ...addrs]
   const probe = `const net=require('net');const out={};let n=${targets.length};for(const h of ${JSON.stringify(targets)}){const s=net.connect(${port},h);const d=v=>{if(h in out)return;s.destroy();out[h]=v;if(!--n)console.log(JSON.stringify(out))};s.on('connect',()=>d('open'));s.on('error',()=>d('closed'));setTimeout(()=>d('closed'),3000)}`
-  const r = hz(['node', '-e', probe])
+  const r = hz(['--open-net', 'node', '-e', probe])
   const out = JSON.parse(r.stdout)
   for (const h of targets) assert.equal(out[h], 'closed', `${h}:${port} must be unreachable: ${r.stdout}`)
   if (!process.env.HAZBOX_NO_NET) {
-    const web = hz(['node', '-e', "fetch('https://registry.npmjs.org/is-number',{method:'HEAD'}).then(r=>console.log(r.status),e=>console.log('fail',e.cause?.code))"])
+    const web = hz(['--open-net', 'node', '-e', "fetch('https://registry.npmjs.org/is-number',{method:'HEAD'}).then(r=>console.log(r.status),e=>console.log('fail',e.cause?.code))"])
     assert.equal(web.stdout.trim(), '200', web.stderr)
   }
+})
+
+test('network: only allowed domains, through the proxy; nothing gets around it', { timeout: 180e3, skip: skip || (!hasPastaBin ? 'needs pasta (passt)' : process.env.HAZBOX_NO_NET ? 'no network' : !fs.existsSync('/usr/bin/curl') ? 'needs curl' : false) }, () => {
+  const code = (...a) => hz([...a.slice(0, -1), 'curl', '-sS', '-m', '15', '-o', '/dev/null', '-w', '%{http_code}', a.at(-1)])
+  const ok = code('https://registry.npmjs.org/is-number')
+  assert.equal(ok.stdout, '200', ok.stderr)
+  const no = code('https://example.com')
+  assert.notEqual(no.stdout, '200')
+  assert.match(no.stderr, /blocked a connection to example\.com:443.*--allow example\.com/)
+  // Around the proxy: by name, by address, and to a name that resolves here.
+  const direct = hz(['sh', '-c', "curl -sS -m 5 --noproxy '*' -o /dev/null https://registry.npmjs.org; echo rc=$?"])
+  assert.match(direct.stdout, /rc=[1-9]/)
+  const ip = hz(['node', '-e', "const s=require('net').connect(443,'1.1.1.1');s.on('connect',()=>console.log('OPEN'));s.on('error',e=>console.log('closed',e.code));setTimeout(()=>{console.log('timeout');process.exit()},4000)"])
+  assert.doesNotMatch(ip.stdout, /OPEN/)
+  // --noproxy '': through the proxy even for localhost (curl skips it there by default).
+  const local = hz(['--allow', 'localhost', 'curl', '-sS', '-m', '5', '--noproxy', '', 'http://localhost/'])
+  assert.match(local.stderr, /public address/)
+  assert.equal(code('--allow', 'example.com', 'https://example.com').stdout, '200')
+  assert.equal(code('--open-net', 'https://example.com').stdout, '200')
 })
 
 test('/etc/shadow and /etc/gshadow are hidden even if the host leaves them readable', { timeout: 180e3, skip }, () => {
@@ -766,8 +785,12 @@ test('pasta: containers and other subnets on this machine\'s bridges are unreach
   // A neighbour address on each such subnet, like a container's.
   const targets = others.map(m => `${m[2]}.${m[3]}.${m[4]}.${m[5] === '24' ? 250 : 77}`)
   const probe = `const net=require('net');const out={};let n=${targets.length};for(const h of ${JSON.stringify(targets)}){const s=net.connect(80,h);const d=v=>{if(h in out)return;s.destroy();out[h]=v;if(!--n)console.log(JSON.stringify(out))};s.on('connect',()=>d('open'));s.on('error',e=>d(e.code));setTimeout(()=>d('timeout'),3000)}`
-  const r = hz(['node', '-e', probe])
+  // --open-net: each bridge subnet gets an unreachable route.
+  const r = hz(['--open-net', 'node', '-e', probe])
   for (const [h, v] of Object.entries(JSON.parse(r.stdout))) assert.equal(v, 'EHOSTUNREACH', `${h} must be routed nowhere: ${r.stdout}`)
+  // By default the box has no routes at all.
+  const d = hz(['node', '-e', probe])
+  for (const [h, v] of Object.entries(JSON.parse(d.stdout))) assert.match(v, /^E(HOST|NET)UNREACH$/, `${h} must be unreachable: ${d.stdout}`)
 })
 
 test('npm does not announce updates in a fresh box home; mounted drives are hidden', { timeout: 180e3, skip }, () => {

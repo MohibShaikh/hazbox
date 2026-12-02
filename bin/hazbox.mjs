@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs'
 import { HazboxError, run } from '../src/run.mjs'
+import { validDomain } from '../src/proxy.mjs'
 
 const HELP = `hazbox: run commands and agents where they can see your project and nothing else.
 
@@ -14,6 +15,9 @@ Run options (before the command):
   --offline          no network at all
   --localhost PORT   let the box reach one service on your localhost, e.g. 5432 (repeatable, or 5432,6379)
   --env NAME         pass one more environment variable through (repeatable)
+  --allow DOMAIN     let the box reach one more domain, e.g. api.stripe.com (repeatable, or a,b;
+                     .example.com allows its subdomains too). Also read from ~/.config/hazbox/allow
+  --open-net         let the box reach the whole internet, not only the allowed domains
   --git-write        allow git commits inside (hooks and config stay read-only)
   --here             use this folder as the project even without a project file
 
@@ -36,7 +40,7 @@ async function main(argv) {
   if (cmd === 'prune') return (await import('../src/prune.mjs')).main(argv.slice(1))
   if (cmd === 'x') return (await import('../src/x.mjs')).main(argv.slice(1))
 
-  const opts = { offline: false, extraEnv: [], here: false, gitWrite: false, localhost: [] }
+  const opts = { offline: false, extraEnv: [], here: false, gitWrite: false, localhost: [], allow: [], openNet: false }
   const rest = [...argv]
   if (rest[0] === 'run') rest.shift()
   while (rest[0]?.startsWith('--')) {
@@ -48,6 +52,12 @@ async function main(argv) {
       if (!name || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new HazboxError('--env needs a variable name')
       opts.extraEnv.push(name)
     }
+    else if (a === '--allow') {
+      const ds = (rest.shift() ?? '').toLowerCase().split(',')
+      if (!ds.every(validDomain)) throw new HazboxError('--allow needs a domain or domains, like --allow api.stripe.com or --allow .example.com')
+      opts.allow.push(...ds)
+    }
+    else if (a === '--open-net') opts.openNet = true
     else if (a === '--here') opts.here = true
     else if (a === '--git-write') opts.gitWrite = true
     else if (a === '--localhost') {

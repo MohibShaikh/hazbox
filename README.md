@@ -20,13 +20,14 @@ hazbox npm run dev
 hazbox claude
 ```
 
-`hazbox check` prints names only, never contents. On my laptop it found 28 things. Inside the box it finds 1: the internet.
+`hazbox check` prints names only, never contents. On my laptop it found 29 things. Inside the box it finds none.
 
 ## What the box blocks
 
 - **Your home.** SSH keys, npm, GitHub and cloud tokens, Claude and Codex logins, browser profiles. The box gets an empty home of its own for each project.
 - **Daemon sockets.** ssh-agent, Docker, D-Bus and every other socket under `/run` and `/tmp`.
-- **Your localhost and Docker networks** (with passt installed). `--localhost 5432` lets one port through.
+- **The internet, except package registries, git hosts and the Anthropic and OpenAI APIs.** Anything else is blocked and named, with the flag that allows it: `--allow api.stripe.com`, or `--open-net` for everything.
+- **Your localhost and Docker networks** (with passt installed on Linux). `--localhost 5432` lets one port through.
 - **Secret env vars, other processes and your other projects.**
 - **`.git` hooks and config.** `.git` is read-only; `--git-write` allows commits and keeps hooks and config read-only.
 - **Typing into your terminal and reading your kernel keyring** on Linux, through a seccomp filter. On macOS, the keychain and clipboard.
@@ -37,7 +38,7 @@ Every item above has a test that plants fake secrets, and each test fails when i
 
 ## Limits
 
-- **The internet is open.** Code in the box can't read your secrets, but it can still send the project's own files, `.env` included. A domain allowlist is next.
+- **Allowed sites can still carry data out.** Code with its own npm or GitHub account could publish or push the project's files, `.env` included, to one of them. It can't send them to a server of its own.
 - **Files inside the project are fair game**, including `.vscode/` settings and `.claude/settings.json` hooks that your tools run later.
 - **On macOS the box hides less than on Linux.** It uses Apple's built-in sandbox: names of files in your home are visible (not their contents), and servers listening on all interfaces are reachable. [The differences →](https://github.com/MohibShaikh/hazbox/blob/main/docs/DETAILS.md#macos)
 - **Linux on x86-64 or arm64, and macOS.** No Windows.

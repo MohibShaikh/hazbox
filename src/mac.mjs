@@ -19,6 +19,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
+import { DEFAULT_ALLOW, userAllow, startProxy, proxyEnv, blockReporter } from './proxy.mjs'
 import {
   HazboxError, ENV_ALLOW, TOOL_DIRS, findProject, dataDir, stateDir, ownDir, gitDirs, findGit, within, readTrim,
 } from './run.mjs'
@@ -46,7 +47,7 @@ const lit = p => `(literal ${q(p)})`
 // exceptions.
 const not = paths => paths.map(p => `(require-not ${sub(p)})`).join(' ')
 
-export function macProfile({ home, project, fakeHome, fakeTmp, readOnly = [], git = null, gitWrite = false, offline = false, localPorts = [] }) {
+export function macProfile({ home, project, fakeHome, fakeTmp, readOnly = [], git = null, gitWrite = false, offline = false, localPorts = [], proxyPort = 0 }) {
   const L = ['(version 1)', '(allow default)']
   // Reading: names and sizes everywhere (tools resolve paths through your
   // home), contents nowhere private except the box's own folders.
@@ -83,7 +84,11 @@ export function macProfile({ home, project, fakeHome, fakeTmp, readOnly = [], gi
   // Network rules follow order (the last match wins), unlike the file
   // rules above; the exceptions come last.
   if (offline) L.push('(deny network-outbound)')
-  else {
+  else if (proxyPort) {
+    // Only hazbox's proxy, which lets the allowed domains through.
+    L.push('(deny network-outbound)', `(allow network-outbound (remote ip "localhost:${proxyPort}"))`)
+    for (const p of localPorts) L.push(`(allow network-outbound (remote ip "localhost:${p}"))`)
+  } else {
     L.push('(deny network-outbound (remote ip "localhost:*"))', '(deny network-outbound (remote unix-socket))')
     L.push('(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))')
     for (const p of localPorts) L.push(`(allow network-outbound (remote ip "localhost:${p}"))`)
@@ -145,11 +150,12 @@ exit $s
     bins.unshift(dir)
   }
 
-  const profile = macProfile({ home: HOME, project, fakeHome, fakeTmp, readOnly, git, gitWrite: opts.gitWrite, offline: opts.offline, localPorts: opts.localhost ?? [] })
+  const proxy = !opts.offline && !opts.openNet ? await startProxy({ allow: [...DEFAULT_ALLOW, ...userAllow(), ...(opts.allow ?? [])], onBlock: blockReporter() }) : null
+  const profile = macProfile({ home: HOME, project, fakeHome, fakeTmp, readOnly, git, gitWrite: opts.gitWrite, offline: opts.offline, localPorts: opts.localhost ?? [], proxyPort: proxy?.port ?? 0 })
   const profileFile = path.join(state, `sandbox.${process.pid}.sb`)
   fs.writeFileSync(profileFile, profile)
 
-  const boxEnv = { HOME: fakeHome, TMPDIR: fakeTmp + '/', PATH: bins.join(':'), HAZBOX: '1' }
+  const boxEnv = { HOME: fakeHome, TMPDIR: fakeTmp + '/', PATH: bins.join(':'), HAZBOX: '1', ...(proxy ? proxyEnv(proxy.port) : {}) }
   for (const k of [...ENV_ALLOW, ...(opts.extraEnv ?? [])]) if (env[k] != null) boxEnv[k] = env[k]
   if (!(opts.extraEnv ?? []).includes('NPM_CONFIG_UPDATE_NOTIFIER')) boxEnv.NPM_CONFIG_UPDATE_NOTIFIER = 'false'
   const gitConf = k => { const r = spawnSync('git', ['config', k], { cwd: project, encoding: 'utf8' }); return r.status === 0 ? r.stdout.trim() : '' }
@@ -167,7 +173,7 @@ exit $s
 
   return new Promise(resolve => {
     const child = spawn(SANDBOX_EXEC, ['-f', profileFile, ...cmd], { stdio, env: boxEnv, cwd: fs.realpathSync(opts.cwd ?? process.cwd()) })
-    const done = code => { fs.rmSync(profileFile, { force: true }); resolve(code) }
+    const done = code => { proxy?.close(); fs.rmSync(profileFile, { force: true }); resolve(code) }
     const tty = process.stdin.isTTY
     let forwarded = null
     const fwd = sig => { forwarded = sig; try { child.kill(sig) } catch {} }

@@ -85,8 +85,10 @@ Turn off the agent's own sandbox. On Ubuntu 26.04, AppArmor stops a bubblewrap s
 
 Read these before you trust it.
 
-- **The internet is open** unless you pass `--offline`. Code in the box can't read your secrets, but it can send the project's own files, `.env` included, anywhere, and it can reach other machines on your network. A domain allowlist is next.
-- **Without `passt` installed, your localhost is open too.** Code in the box can then reach services listening on localhost and abstract unix sockets, X11 among them (which matters only if your X server lets same-user clients in without a cookie; `hazbox check` tests for that). hazbox tells you once.
+- **Allowed sites can still carry data out.** The default list holds sites that accept uploads: code with its own npm or GitHub account could publish or push the project's files, `.env` included, there. It can't reach a server of its own. Every `--allow` widens this, and `--open-net` removes it.
+- **Only ports 80 and 443 go through the proxy**, so git over ssh doesn't work in the box. Use https remotes.
+- **Node's built-in `fetch` follows the proxy settings from Node 24** (`NODE_USE_ENV_PROXY`). With older Node, `fetch` gets no network in the box; npm, pnpm, yarn, git, curl, pip, cargo and the agents use the proxy.
+- **Without `passt` installed on Linux, the network limit can't be enforced**: programs that use the proxy settings are limited, others reach the whole internet. **Your localhost is open too.** Code in the box can then reach services listening on localhost and abstract unix sockets, X11 among them (which matters only if your X server lets same-user clients in without a cookie; `hazbox check` tests for that). hazbox tells you once.
 - **With passt, networks that appear after the box starts aren't blocked**, such as a VPN you connect mid-run. The next run picks them up.
 - **With passt, the box is IPv4 only, and ports it listens on are forwarded to your machine**, so dev servers work. A server in the box that listens on all interfaces (such as `vite --host`) is reachable from your network too, as it would be without hazbox; one that listens on localhost only is not. Code in the box could also listen on a free port that a program outside expects to find its own service on, such as 5432 while your Postgres is stopped.
 - **Git hooks kept in the project are project files.** If your repo uses `core.hooksPath`, husky or lefthook, the hooks live in the project, so code in the box can change them like any other file.
@@ -121,6 +123,24 @@ Where it's weaker than Linux:
 - **The box doesn't read your npm cache.** Its npm cache starts empty in each project's box home, so the first install there downloads everything.
 - **Agents don't get your instructions and skills** (`~/.claude/CLAUDE.md` and the rest); Linux mounts them read-only. Logging an agent in inside the box is untested on macOS.
 - **Apple has marked `sandbox-exec` deprecated** for years. It still ships in current macOS and the tests run on every change, but Apple could change it.
+
+## Network
+
+Unless you pass `--open-net` or `--offline`, the box reaches only these sites, through a proxy hazbox runs outside it:
+
+- package registries: npm, yarn, JSR, PyPI, crates.io, the Go module proxy, RubyGems, Maven Central, and nodejs.org for native module headers
+- git hosts: GitHub (including release downloads), GitLab, Bitbucket
+- coding agents: the Anthropic and OpenAI APIs and their login pages
+
+The box has no other route out: on Linux, pasta's network has no routes except to the proxy; on macOS, the sandbox profile denies every connection except to it. A tool that ignores the proxy settings gets no network. The proxy also refuses any allowed name that resolves to an address on your machine or your network.
+
+When the box tries a site that isn't allowed, hazbox prints it once, with the flag that allows it:
+
+```
+hazbox: blocked a connection to api.stripe.com:443: api.stripe.com is not on the allowed list. To allow it: hazbox --allow api.stripe.com <command>, or add it to ~/.config/hazbox/allow.
+```
+
+`--allow .example.com` allows example.com and its subdomains. `~/.config/hazbox/allow` holds your permanent additions, one per line; the box can't read or change it.
 
 ## Install
 

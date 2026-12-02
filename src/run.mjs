@@ -12,6 +12,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
 import { seccompFilter } from './seccomp.mjs'
+import { DEFAULT_ALLOW, userAllow, startProxy, proxyEnv, blockReporter } from './proxy.mjs'
 
 // Agents' own instructions and skills, mounted read-only when the command
 // is that agent, so it behaves as it does outside. Never their logins,
@@ -492,6 +493,15 @@ export async function run(cmd, opts = {}) {
   let built
   try { built = buildArgs({ ...opts, overlay, layers: claim?.layers, pasta: pasta ? boxNameservers(info.pastaFeat) : false, agent: path.basename(cmd[0]) }) } catch (e) { claim?.release(); reg.release(); throw e }
   const { args, state, env: boxEnv, pins } = built
+  // The network: only the allowed domains, through hazbox's proxy, unless
+  // --open-net. Enforced by pasta's network having no routes; without
+  // pasta, the box shares your network and the limit can't be enforced.
+  let proxy = null
+  if (!opts.offline && !opts.openNet) {
+    try { proxy = await startProxy({ allow: [...DEFAULT_ALLOW, ...userAllow(), ...(opts.allow ?? [])], onBlock: blockReporter() }) } catch (e) { claim?.release(); reg.release(); throw e }
+    Object.assign(boxEnv, proxyEnv(proxy.port))
+    if (!pasta) noticeOnce('no-netlimit', `hazbox: without pasta, the box's network can't be limited to the allowed domains; only programs that use the proxy settings are limited. ${NO_PASST.split('\n')[1] ?? ''}`)
+  }
 
   // fd 3: the seccomp filter, which bwrap reads before running cmd.
   // Every other fd this process inherited (from a terminal multiplexer, an
@@ -559,8 +569,16 @@ shift; exec "$@"`, 'sh', statBin, awk, ...pins, '--', ...cmd]
       if (spawnSync('mkfifo', ['-m', '600', watch]).status !== 0) throw new HazboxError(`couldn't create ${watch}. Nothing was run.`)
       watchFd = fs.openSync(watch, 'r+')
       file = pasta
-      argv = [...pastaArgs(info.pastaFeat, opts.localhost), '--', '/bin/sh', '-c', `f=$1; w=$2; shift 2
+      // With the proxy, the box gets no routes at all: it reaches only its
+      // own loopback, where pasta forwards the proxy's port. Old pasta
+      // (without --host-lo-to-ns-lo) answers dev-server connections from
+      // the gateway address, so that one route stays.
+      const lock = proxy ? `gw=$(${ip} -4 route show default | sed -n 's/.* via \\([0-9.]*\\) dev \\([^ ]*\\).*/\\1 \\2/p' | head -1)
+${ip} route flush table main || { echo "hazbox: couldn't take the box's network routes away, so nothing was run." >&2; exit 125; }
+${info.pastaFeat.hostLo ? '' : `[ -z "$gw" ] || ${ip} route add \${gw%% *} dev \${gw##* } || exit 125`}` : ''
+      argv = [...pastaArgs(info.pastaFeat, [...(opts.localhost ?? []), ...(proxy ? [proxy.port] : [])]), '--', '/bin/sh', '-c', `f=$1; w=$2; shift 2
 ${blocks.length ? `printf 'route add unreachable %s\\n' ${blocks.join(' ')} | ${ip} -batch - || { echo "hazbox: couldn't make this machine's other addresses unreachable, so nothing was run." >&2; exit 125; }` : ''}
+${lock}
 (${findBin('cat')} "$w" >/dev/null; kill -KILL -1) 2>/dev/null &
 "$@" 3<"$f"`, 'sh', filter ? seccompFile : '/dev/null', watch, bwrap, ...args, '--', ...inner]
     }
@@ -568,6 +586,7 @@ ${blocks.length ? `printf 'route add unreachable %s\\n' ${blocks.join(' ')} | ${
     // but older ones (Ubuntu 24.04's) pass them on.
     const child = spawn(file, argv, { stdio, env: boxEnv })
     const done = code => {
+      proxy?.close()
       claim?.release()
       reg.release()
       fs.rmSync(seccompFile, { force: true })

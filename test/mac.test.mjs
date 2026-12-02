@@ -134,11 +134,24 @@ test('localhost is unreachable, except ports passed with --localhost', { skip },
   const port = s.address().port
   assert.match(nodeIn(connectJs({ port, host: '127.0.0.1' })).stdout, /BLOCKED/)
   assert.match(hz(['--localhost', String(port), 'node', '-e', connectJs({ port, host: '127.0.0.1' })]).stdout, /CONNECTED/)
+  assert.match(hz(['--open-net', 'node', '-e', connectJs({ port, host: '127.0.0.1' })]).stdout, /BLOCKED/)
+  assert.match(hz(['--open-net', '--localhost', String(port), 'node', '-e', connectJs({ port, host: '127.0.0.1' })]).stdout, /CONNECTED/)
 })
 
-test('the internet works; --offline has none', { skip: skip || (process.env.HAZBOX_NO_NET ? 'no network' : false) }, () => {
-  const js = "fetch('https://registry.npmjs.org/hazbox',{method:'HEAD'}).then(r=>console.log('NET '+r.status),e=>console.log('NONET '+(e.cause?.code||e.message)))"
-  assert.match(nodeIn(js).stdout, /NET 200/)
+test('network: only allowed domains, through the proxy; nothing gets around it; --offline has none', { skip: skip || (process.env.HAZBOX_NO_NET ? 'no network' : false) }, () => {
+  const code = (...a) => hz([...a.slice(0, -1), 'curl', '-sS', '-m', '15', '-o', '/dev/null', '-w', '%{http_code}', a.at(-1)])
+  const ok = code('https://registry.npmjs.org/is-number')
+  assert.equal(ok.stdout, '200', ok.stderr)
+  const no = code('https://example.com')
+  assert.notEqual(no.stdout, '200')
+  assert.match(no.stderr, /blocked a connection to example\.com:443.*--allow example\.com/)
+  const direct = hz(['sh', '-c', "curl -sS -m 5 --noproxy '*' -o /dev/null https://registry.npmjs.org; echo rc=$?"])
+  assert.match(direct.stdout, /rc=[1-9]/)
+  assert.match(nodeIn(connectJs({ port: 443, host: '1.1.1.1' })).stdout, /BLOCKED/)
+  assert.match(hz(['--allow', 'localhost', 'curl', '-sS', '-m', '5', '--noproxy', '', 'http://localhost/']).stderr, /public address/)
+  assert.equal(code('--allow', 'example.com', 'https://example.com').stdout, '200')
+  const js = "fetch('https://example.com',{method:'HEAD'}).then(r=>console.log('NET '+r.status),e=>console.log('NONET '+(e.cause?.code||e.message)))"
+  assert.match(hz(['--open-net', 'node', '-e', js]).stdout, /NET 200/)
   assert.match(hz(['--offline', 'node', '-e', js]).stdout, /NONET/)
 })
 
