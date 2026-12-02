@@ -2,24 +2,31 @@
 import { readFileSync } from 'node:fs'
 import { HazboxError, run } from '../src/run.mjs'
 import { validDomain, domainOf } from '../src/proxy.mjs'
+import { openEvents } from '../src/events.mjs'
+import path from 'node:path'
 
 const HELP = `hazbox: run commands and agents where they can see your project and nothing else.
 
   hazbox <command> [args]        run a command in the box (Linux, macOS)
   hazbox check [--json]          show what code running here could steal
-  hazbox x <pkg>[@ver] [args]    show who published a package, then run it in the box
+                                 (exits 1 if anything is exposed, 0 if nothing is)
+  hazbox x [-y] <pkg>[@ver] [args]  show who published a package, then run it in the box
+                                 (-y: run without asking; flags go before the package)
   hazbox prune [--all]           delete box state of projects that no longer exist
   hazbox --version
 
 Run options (before the command):
-  --offline          no network at all
+  --offline          no network (with --localhost, only those ports on your localhost)
   --localhost PORT   let the box reach one service on your localhost, e.g. 5432 (repeatable, or 5432,6379)
   --env NAME         pass one more environment variable through (repeatable)
   --allow DOMAIN     let the box reach one more domain, e.g. api.stripe.com (repeatable, or a,b;
                      .example.com allows its subdomains too). Also read from ~/.config/hazbox/allow
+  --allow-only DOMAIN  allow only these domains, instead of the defaults plus them (repeatable, or a,b)
   --open-net         let the box reach the whole internet, not only the allowed domains
+  --events-file FILE append what hazbox does (start, blocked sites, errors, exit) to FILE as
+                     JSON lines, apart from the command's output. FILE must be outside the project
   --git-write        allow git commits inside (hooks and config stay read-only)
-  --here             use this folder as the project even without a project file
+  --here             use exactly this folder as the project, even inside a bigger one
 
 Examples:
   hazbox npm install
@@ -28,6 +35,8 @@ Examples:
   hazbox claude
   npx hazbox check
 `
+
+const cliOpts = { offline: false, extraEnv: [], here: false, gitWrite: false, localhost: [], allow: [], allowOnly: false, openNet: false }
 
 async function main(argv) {
   const cmd = argv[0]
@@ -40,7 +49,7 @@ async function main(argv) {
   if (cmd === 'prune') return (await import('../src/prune.mjs')).main(argv.slice(1))
   if (cmd === 'x') return (await import('../src/x.mjs')).main(argv.slice(1))
 
-  const opts = { offline: false, extraEnv: [], here: false, gitWrite: false, localhost: [], allow: [], openNet: false }
+  const opts = cliOpts
   const rest = [...argv]
   if (rest[0] === 'run') rest.shift()
   while (rest[0]?.startsWith('--')) {
@@ -53,10 +62,17 @@ async function main(argv) {
       if (!name || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new HazboxError('--env needs a variable name')
       opts.extraEnv.push(name)
     }
-    else if (a === '--allow') {
+    else if (a === '--allow' || a === '--allow-only') {
       const ds = (rest.shift() ?? '').split(',').map(domainOf)
-      if (!ds.every(validDomain)) throw new HazboxError('--allow needs a domain or domains, like --allow api.stripe.com or --allow .example.com')
+      if (!ds.every(validDomain)) throw new HazboxError(`${a} needs a domain or domains, like ${a} api.stripe.com or ${a} .example.com`)
       opts.allow.push(...ds)
+      if (a === '--allow-only') opts.allowOnly = true
+    }
+    else if (a === '--events-file') {
+      const f = rest.shift()
+      if (!f) throw new HazboxError('--events-file needs a file path')
+      opts.eventsFile = path.resolve(f)
+      opts.emit = openEvents(opts.eventsFile)
     }
     else if (a === '--open-net') opts.openNet = true
     else if (a === '--here') opts.here = true
@@ -75,6 +91,7 @@ async function main(argv) {
 }
 
 main(process.argv.slice(2)).then(code => process.exit(code ?? 0), e => {
+  cliOpts.emit?.({ event: 'error', message: e instanceof HazboxError ? e.message : String(e) })
   console.error(e instanceof HazboxError ? `hazbox: ${e.message}` : e)
   process.exit(e instanceof HazboxError ? 2 : 1)
 })

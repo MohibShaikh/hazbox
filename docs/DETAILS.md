@@ -94,10 +94,20 @@ cd ../app-agent-1 && hazbox --git-write claude
 
 Things to know:
 
+- **`--here` boxes exactly the folder you're in**, even inside a bigger project, so a worker can get one subfolder.
 - **Boxes of one project share its box home** (`~/.local/share/hazbox/projects/<hash>`), so two workers in the same folder see each other's caches and agent logins. Separate worktrees are separate projects.
 - **A box doesn't start while a box for a folder containing its project is running**, or, with `--git-write`, while a box that can write its git dir is running. Code in the first box could otherwise swap the second box's folders for links while it starts. So don't nest worktrees inside the main checkout, and don't run `--git-write` in the main checkout next to worktree workers.
 - **Worktrees share their branches.** With `--git-write`, a worker can move any branch of the repo, not just its own, as git allows any worktree to.
 - **Each blocked site is printed once on stderr**, as a line starting with `hazbox: blocked a connection to`.
+- **Install it rather than call it through npx.** On my laptop `npx -y hazbox@1.1.0 --version` took 918 ms against 90 ms for the installed command (medians of 7 runs, 2026-12-02), and that difference comes with every call.
+- **A box can't start another box.** hazbox says so and exits with 2.
+
+For an orchestrator:
+
+- **`--events-file FILE`** appends what hazbox does to FILE, one JSON object per line, separate from the worker's own output: `start` (project, network mode), `blocked` (host, port, reason), `error` (hazbox refused to run; nothing ran) and `exit` (the command's exit code). Each line has a `time`. FILE must be outside the project, where code in the box can't write to it.
+- **`--allow-only a.com,b.com`** gives a worker exactly those sites instead of the default list plus them.
+- **`--offline --localhost 7000`** gives a worker no internet, only that port on your localhost, such as the orchestrator's own API (Linux needs pasta for this).
+- **`hazbox check --json`** exits 1 if anything is exposed and 0 if nothing is.
 
 ## Limits
 

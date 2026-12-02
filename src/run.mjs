@@ -12,7 +12,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
 import { seccompFilter } from './seccomp.mjs'
-import { DEFAULT_ALLOW, userAllow, startProxy, proxyEnv, blockReporter } from './proxy.mjs'
+import { allowList, startProxy, proxyEnv, blockReporter } from './proxy.mjs'
 
 // Agents' own instructions and skills, mounted read-only when the command
 // is that agent, so it behaves as it does outside. Never their logins,
@@ -25,7 +25,7 @@ export const ENV_ALLOW = ['USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM
 // Toolchains that live in $HOME. Read-only, so code inside can't replace a
 // CLI you later run outside. Only these dirs, never their parents
 // (~/.cargo also holds credentials.toml).
-export const TOOL_DIRS = ['.local/bin', '.local/share/fnm', '.nvm/versions', '.volta', '.local/share/pnpm', '.bun/bin', '.deno/bin',
+export const TOOL_DIRS = ['.opencode/bin', '.local/bin', '.local/share/fnm', '.nvm/versions', '.volta', '.local/share/pnpm', '.bun/bin', '.deno/bin',
   '.pyenv', '.local/share/uv/python', '.local/share/uv/tools', '.local/share/claude/versions', '.local/share/fastshim', '.cargo/bin', '.rustup', 'go/bin', '.local/go', '.sdkman/candidates']
 // Never treat these as a project: mounting them read-write would hand the
 // box the secrets they hold.
@@ -86,14 +86,16 @@ export function findProject(cwd, HOME, here = false) {
   cwd = fs.realpathSync(cwd)
   const home = fs.realpathSync(HOME)
   let project = '', marker = ''
-  for (let d = cwd; d !== home && d !== '/'; d = path.dirname(d)) {
+  // --here: exactly this folder, even inside a bigger project.
+  if (here) project = cwd
+  else for (let d = cwd; d !== home && d !== '/'; d = path.dirname(d)) {
     if (exists(path.join(d, '.git'))) { project = d; break }
     if (!marker && MARKERS.some(m => exists(path.join(d, m)))) marker = d
   }
   project ||= marker
   // An empty folder has nothing to expose, so it can be the project as is
   // (scaffolders like create-vite start in one).
-  if (!project && (here || isEmptyDir(cwd))) project = cwd
+  if (!project && isEmptyDir(cwd)) project = cwd
   if (!project) {
     throw new HazboxError(`${cwd} doesn't look like a project (no git repo or project file such as package.json). Run from a project, or pass --here to use this folder.`)
   }
@@ -486,13 +488,21 @@ function hostBlocks(ip) {
 }
 
 export async function run(cmd, opts = {}) {
+  if (process.env.HAZBOX === '1') throw new HazboxError("this is already inside a hazbox box, and a box can't start another. Run the command directly. Nothing was run.")
+  if (opts.eventsFile) {
+    const p = findProject(opts.cwd ?? process.cwd(), os.homedir(), opts.here)
+    if (within(real(path.dirname(opts.eventsFile)) || path.dirname(opts.eventsFile), p)) throw new HazboxError(`--events-file ${opts.eventsFile} is inside the project, where code in the box could write to it. Put it outside. Nothing was run.`)
+  }
   if (MAC) return (await import('./mac.mjs')).runMac(cmd, opts)
   if (process.platform !== 'linux') throw new HazboxError(`hazbox run supports Linux and macOS; this is ${process.platform}. Nothing was run.`)
   const bwrap = findBwrap()
   if (!bwrap) throw new HazboxError('bubblewrap is not installed. Install it with your package manager, e.g.\n  sudo apt install bubblewrap   # Debian/Ubuntu\n  sudo dnf install bubblewrap   # Fedora\n  sudo pacman -S bubblewrap     # Arch\nNothing was run.')
   const info = bwrapInfo(bwrap)
   const { overlay } = info
-  const pasta = !opts.offline && info.pasta ? findBin('pasta') : null
+  // pasta also for --offline --localhost: a network with no routes, only
+  // the ports passed through.
+  const pasta = (!opts.offline || opts.localhost?.length) && info.pasta ? findBin('pasta') : null
+  if (opts.offline && opts.localhost?.length && !pasta) throw new HazboxError(`--offline with --localhost needs pasta (the passt package), which ${findBin('pasta') ? "can't start here; `hazbox check` shows the fix" : 'is not installed'}. Nothing was run.`)
   // No passt: say so once. passt installed but failing: say so every run
   // (the full fix the first time, and always in `hazbox check`).
   if (!opts.offline && !pasta && !info.pastaError) noticeOnce('no-passt', `hazbox: ${NO_PASST}. This note shows once.`)
@@ -505,19 +515,20 @@ export async function run(cmd, opts = {}) {
   let claim
   try { claim = overlay ? claimLayers(stateDir(projectDir)) : null } catch (e) { reg.release(); throw e }
   let built
-  try { built = buildArgs({ ...opts, overlay, layers: claim?.layers, pasta: pasta ? boxNameservers(info.pastaFeat) : false, agent: path.basename(cmd[0]) }) } catch (e) { claim?.release(); reg.release(); throw e }
+  try { built = buildArgs({ ...opts, offline: opts.offline && !pasta, overlay, layers: claim?.layers, pasta: pasta ? boxNameservers(info.pastaFeat) : false, agent: path.basename(cmd[0]) }) } catch (e) { claim?.release(); reg.release(); throw e }
   const { args, state, env: boxEnv, pins } = built
   // The network: only the allowed domains, through hazbox's proxy, unless
   // --open-net. Enforced by pasta's network having no routes; without
   // pasta, the box shares your network and the limit can't be enforced.
   let proxy = null
   if (!opts.offline && !opts.openNet) {
-    try { proxy = await startProxy({ allow: [...DEFAULT_ALLOW, ...userAllow(), ...(opts.allow ?? [])], onBlock: blockReporter() }) } catch (e) { claim?.release(); reg.release(); throw e }
+    try { proxy = await startProxy({ allow: allowList(opts), onBlock: blockReporter(opts.emit) }) } catch (e) { claim?.release(); reg.release(); throw e }
     Object.assign(boxEnv, proxyEnv(proxy.port, boxEnv.PATH.split(':').filter(d => !d.startsWith('/run/')), boxEnv.NODE_OPTIONS))
     if (!pasta) console.error(`hazbox: without pasta, the box's network can't be limited to the allowed sites; only programs that use the proxy settings are. ${info.pastaError ? '`hazbox check` shows how to fix pasta here.' : NO_PASST.split('\n')[1] ?? ''}`)
   }
   // Which network the box has, for `hazbox check` inside.
   boxEnv.HAZBOX_NET = opts.offline ? 'none' : !proxy ? 'open' : pasta ? 'allowed' : 'unenforced'
+  opts.emit?.({ event: 'start', project: projectDir, network: boxEnv.HAZBOX_NET, pid: process.pid })
 
   // fd 3: the seccomp filter, which bwrap reads before running cmd.
   // Every other fd this process inherited (from a terminal multiplexer, an
@@ -589,7 +600,7 @@ shift; exec "$@"`, 'sh', statBin, awk, ...pins, '--', ...cmd]
       // own loopback, where pasta forwards the proxy's port. Old pasta
       // (without --host-lo-to-ns-lo) answers dev-server connections from
       // the gateway address, so that one route stays.
-      const lock = proxy ? `gw=$(${ip} -4 route show default | sed -n 's/.* via \\([0-9.]*\\) dev \\([^ ]*\\).*/\\1 \\2/p' | head -1)
+      const lock = proxy || opts.offline ? `gw=$(${ip} -4 route show default | sed -n 's/.* via \\([0-9.]*\\) dev \\([^ ]*\\).*/\\1 \\2/p' | head -1)
 ${ip} route flush table main || { echo "hazbox: couldn't take the box's network routes away, so nothing was run." >&2; exit 125; }
 ${info.pastaFeat.hostLo ? '' : `[ -z "$gw" ] || ${ip} route add \${gw%% *} dev \${gw##* } || exit 125`}` : ''
       argv = [...pastaArgs(info.pastaFeat, [...(opts.localhost ?? []), ...(proxy ? [proxy.port] : [])]), '--', '/bin/sh', '-c', `f=$1; w=$2; shift 2
@@ -602,6 +613,7 @@ ${lock}
     // but older ones (Ubuntu 24.04's) pass them on.
     const child = spawn(file, argv, { stdio, env: boxEnv })
     const done = code => {
+      opts.emit?.({ event: 'exit', code })
       proxy?.close()
       claim?.release()
       reg.release()

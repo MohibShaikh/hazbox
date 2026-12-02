@@ -45,6 +45,12 @@ export function domainOf(s) {
   return t
 }
 
+// The sites a box may reach: the defaults, your file and --allow; or, with
+// --allow-only, just those.
+export function allowList(opts = {}) {
+  return opts.allowOnly ? [...(opts.allow ?? [])] : [...DEFAULT_ALLOW, ...userAllow(), ...(opts.allow ?? [])]
+}
+
 export function allowed(host, list) {
   const h = host.toLowerCase().replace(/\.$/, '')
   return list.some(d => d.startsWith('.') ? h === d.slice(1) || h.endsWith(d) : h === d)
@@ -161,9 +167,10 @@ export function proxyEnv(port, bins = [], nodeOptions = '') {
 }
 
 // Prints each blocked host once per run.
-export function blockReporter() {
+export function blockReporter(emit = () => {}) {
   const seen = new Set()
   return (host, port, why) => {
+    emit({ event: 'blocked', host, port, reason: why })
     const key = `${host}:${port}`
     if (seen.has(key)) return
     // Past 50 sites, say so once and stop printing.

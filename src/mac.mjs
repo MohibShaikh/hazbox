@@ -19,7 +19,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
-import { DEFAULT_ALLOW, userAllow, startProxy, proxyEnv, blockReporter } from './proxy.mjs'
+import { allowList, startProxy, proxyEnv, blockReporter } from './proxy.mjs'
 import {
   HazboxError, ENV_ALLOW, TOOL_DIRS, gitIdentity, findProject, dataDir, stateDir, ownDir, gitDirs, findGit, within, readTrim,
 } from './run.mjs'
@@ -89,8 +89,10 @@ export function macProfile({ home, project, fakeHome, fakeTmp, readOnly = [], gi
   // Docker), except the DNS resolver.
   // Network rules follow order (the last match wins), unlike the file
   // rules above; the exceptions come last.
-  if (offline) L.push('(deny network-outbound)')
-  else if (proxyPort) {
+  if (offline) {
+    L.push('(deny network-outbound)')
+    for (const p of localPorts) L.push(`(allow network-outbound (remote ip "localhost:${p}"))`)
+  } else if (proxyPort) {
     // Only hazbox's proxy, which lets the allowed domains through.
     L.push('(deny network-outbound)', `(allow network-outbound (remote ip "localhost:${proxyPort}"))`)
     for (const p of localPorts) L.push(`(allow network-outbound (remote ip "localhost:${p}"))`)
@@ -161,13 +163,14 @@ exit $s
     bins.unshift(dir)
   }
 
-  const proxy = !opts.offline && !opts.openNet ? await startProxy({ allow: [...DEFAULT_ALLOW, ...userAllow(), ...(opts.allow ?? [])], onBlock: blockReporter() }) : null
+  const proxy = !opts.offline && !opts.openNet ? await startProxy({ allow: allowList(opts), onBlock: blockReporter(opts.emit) }) : null
   const profile = macProfile({ home: HOME, project, fakeHome, fakeTmp, readOnly, git, gitWrite: opts.gitWrite, offline: opts.offline, localPorts: opts.localhost ?? [], proxyPort: proxy?.port ?? 0 })
   const profileFile = path.join(state, `sandbox.${process.pid}.sb`)
   fs.writeFileSync(profileFile, profile)
 
   // HAZBOX_NET tells `hazbox check` inside which network the box has.
   const boxEnv = { HOME: fakeHome, TMPDIR: fakeTmp + '/', PATH: bins.join(':'), HAZBOX: '1', HAZBOX_NET: opts.offline ? 'none' : proxy ? 'allowed' : 'open' }
+  opts.emit?.({ event: 'start', project, network: boxEnv.HAZBOX_NET, pid: process.pid })
   for (const k of [...ENV_ALLOW, ...(opts.extraEnv ?? [])]) if (env[k] != null) boxEnv[k] = env[k]
   if (proxy) Object.assign(boxEnv, proxyEnv(proxy.port, bins, boxEnv.NODE_OPTIONS))
   if (!(opts.extraEnv ?? []).includes('NPM_CONFIG_UPDATE_NOTIFIER')) boxEnv.NPM_CONFIG_UPDATE_NOTIFIER = 'false'
@@ -201,7 +204,7 @@ exit $s
     dog.stdin.on('error', () => {})
     const killAll = () => { try { process.kill(-child.pid, 'SIGKILL') } catch {} }
     process.on('exit', killAll)
-    const done = code => { killAll(); dog.kill(); proxy?.close(); fs.rmSync(profileFile, { force: true }); resolve(code) }
+    const done = code => { opts.emit?.({ event: 'exit', code }); killAll(); dog.kill(); proxy?.close(); fs.rmSync(profileFile, { force: true }); resolve(code) }
     let forwarded = null, exited = false
     // As on Linux: if the command ignores the signal, the box goes 5 s later.
     const fwd = sig => {

@@ -3,7 +3,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import net from 'node:net'
-import { allowed, localAddress, validDomain, domainOf, startProxy } from '../src/proxy.mjs'
+import { allowed, allowList, DEFAULT_ALLOW, localAddress, validDomain, domainOf, startProxy } from '../src/proxy.mjs'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 const BIN = fileURLToPath(new URL('../bin/hazbox.mjs', import.meta.url))
@@ -66,4 +66,11 @@ test('the proxy refuses names off the list, other ports, and names that resolve 
     assert.equal(blocked.length, 4, blocked.join('\n'))
     assert.match(blocked[2], /public address/)
   } finally { p.close() }
+})
+
+test('allowList: defaults plus --allow; --allow-only replaces them', () => {
+  assert.ok(allowList({ allow: ['a.com'] }).includes('registry.npmjs.org'))
+  assert.ok(allowList({ allow: ['a.com'] }).includes('a.com'))
+  assert.deepEqual(allowList({ allow: ['a.com'], allowOnly: true }), ['a.com'])
+  assert.ok(DEFAULT_ALLOW.length > 10)
 })

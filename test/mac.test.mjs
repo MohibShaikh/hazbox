@@ -299,3 +299,20 @@ test('a command that ignores SIGTERM is killed 5 s later', { skip }, async () =>
   assert.ok(Date.now() - t0 < 9000, `took ${Date.now() - t0} ms`)
   assert.notEqual(status, 0)
 })
+
+test('--offline --localhost reaches only that port; --allow-only and --events-file work', { skip }, async () => {
+  const s = await listen(0)
+  const port = s.address().port
+  assert.match(hz(['--offline', '--localhost', String(port), 'node', '-e', connectJs({ port, host: '127.0.0.1' })]).stdout, /CONNECTED/)
+  assert.match(hz(['--offline', '--localhost', String(port), 'node', '-e', connectJs({ port: 443, host: '1.1.1.1' })]).stdout, /BLOCKED/)
+  if (process.env.HAZBOX_NO_NET) return
+  const code = (...a) => hz([...a.slice(0, -1), 'curl', '-sS', '-m', '15', '-o', '/dev/null', '-w', '%{http_code}', a.at(-1)]).stdout
+  assert.notEqual(code('--allow-only', 'example.com', 'https://registry.npmjs.org/is-number'), '200')
+  assert.equal(code('--allow-only', 'example.com', 'https://example.com'), '200')
+  const file = path.join(tmp, 'events.jsonl')
+  hz(['--events-file', file, 'curl', '-sS', '-m', '10', '-o', '/dev/null', 'https://example.com'])
+  const ev = fs.readFileSync(file, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  assert.equal(ev[0].event, 'start')
+  assert.ok(ev.some(e => e.event === 'blocked' && e.host === 'example.com'), JSON.stringify(ev))
+  assert.equal(ev.at(-1).event, 'exit')
+})

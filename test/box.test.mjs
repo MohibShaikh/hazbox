@@ -949,3 +949,65 @@ test('check inside says what the network is: limited by default, open with --ope
   const o = hz(['--open-net', 'node', path.join(proj, '.probe/run-check.mjs')])
   assert.equal(net({ json: JSON.parse(o.stdout) }).exposed, true)
 })
+
+test('--offline --localhost: only that port, no internet', { timeout: 180e3, skip: skip || (!hasPastaBin ? 'needs pasta (passt)' : false) }, async () => {
+  const s = await new Promise(r => { const x = net.createServer(c => c.end('pong')).listen(0, '127.0.0.1', () => { servers.push(x); r(x) }) })
+  const port = s.address().port
+  // Connect only: hz() blocks this process, so the server here can't answer.
+  const probe = (h, p) => `const s=require('net').connect(${p},'${h}');s.on('connect',()=>{console.log('OPEN');process.exit()});s.on('error',e=>{console.log('closed',e.code);process.exit()});setTimeout(()=>{console.log('timeout');process.exit()},4000)`
+  assert.match(hz(['--offline', '--localhost', String(port), 'node', '-e', probe('127.0.0.1', port)]).stdout, /OPEN/)
+  assert.doesNotMatch(hz(['--offline', '--localhost', String(port), 'node', '-e', probe('1.1.1.1', 443)]).stdout, /OPEN/)
+  assert.match(hz(['--offline', 'node', '-e', probe('127.0.0.1', port)]).stdout, /closed|timeout/)
+})
+
+test('agent CLIs in ~/.opencode/bin run inside, read-only', { timeout: 180e3, skip }, () => {
+  const bin = path.join(home, '.opencode/bin')
+  fs.mkdirSync(bin, { recursive: true })
+  fs.writeFileSync(path.join(bin, 'opencode'), '#!/bin/sh\necho opencode-ran\n', { mode: 0o755 })
+  const r = hz(['sh', '-c', `"${bin}/opencode"; echo x >> "${bin}/opencode" 2>/dev/null && echo WROTE`])
+  assert.match(r.stdout, /opencode-ran/, r.stderr)
+  assert.doesNotMatch(r.stdout, /WROTE/)
+})
+
+test('a box refuses to start inside a box, and says why', { timeout: 60e3, skip }, () => {
+  const r = hz(['true'], proj, { HAZBOX: '1' })
+  assert.equal(r.status, 2)
+  assert.match(r.stderr, /already inside a hazbox box/)
+})
+
+test('--here uses exactly this folder, even inside a bigger project', { timeout: 180e3, skip }, () => {
+  const sub = path.join(proj, 'sub-here')
+  fs.mkdirSync(sub, { recursive: true })
+  try {
+    const r = hz(['--here', 'sh', '-c', 'ls -A ..; cat ../.git/HEAD 2>&1; echo END'], sub)
+    assert.match(r.stdout, /END/, r.stderr)
+    assert.doesNotMatch(r.stdout, /^\.git$|ref: refs/m)
+  } finally { fs.rmSync(sub, { recursive: true, force: true }) }
+})
+
+test('--events-file logs start, blocked sites and exit as JSON lines, outside the project only', { timeout: 180e3, skip: skip || (process.env.HAZBOX_NO_NET ? 'no network' : !fs.existsSync('/usr/bin/curl') ? 'needs curl' : false) }, () => {
+  const file = path.join(tmp, 'events.jsonl')
+  fs.rmSync(file, { force: true })
+  hz(['--events-file', file, 'curl', '-sS', '-m', '10', '-o', '/dev/null', 'https://example.com'])
+  const ev = fs.readFileSync(file, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  assert.equal(ev[0].event, 'start')
+  assert.equal(ev[0].project, fs.realpathSync(proj))
+  assert.ok(ev.some(e => e.event === 'blocked' && e.host === 'example.com' && e.port === 443), JSON.stringify(ev))
+  assert.equal(ev.at(-1).event, 'exit')
+  assert.notEqual(ev.at(-1).code, 0)
+  assert.ok(ev.every(e => !isNaN(Date.parse(e.time))))
+  // A refusal is logged too.
+  fs.rmSync(file)
+  assert.equal(hz(['--events-file', file, 'true'], home).status, 2)
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8').trim()).event, 'error')
+  // Inside the project, where the box could forge lines, it's refused.
+  const inside = hz(['--events-file', path.join(proj, 'ev.jsonl'), 'true'])
+  assert.equal(inside.status, 2)
+  assert.match(inside.stderr, /inside the project/)
+})
+
+test('--allow-only replaces the default list', { timeout: 180e3, skip: skip || (process.env.HAZBOX_NO_NET ? 'no network' : !fs.existsSync('/usr/bin/curl') ? 'needs curl' : false) }, () => {
+  const code = (...a) => hz([...a.slice(0, -1), 'curl', '-sS', '-m', '15', '-o', '/dev/null', '-w', '%{http_code}', a.at(-1)]).stdout
+  assert.notEqual(code('--allow-only', 'example.com', 'https://registry.npmjs.org/is-number'), '200')
+  assert.equal(code('--allow-only', 'example.com', 'https://example.com'), '200')
+})
