@@ -201,7 +201,10 @@ export async function check() {
     add('sockets', 'X11 display (keystrokes, screen)', x11.length > 0, x11.join(', '))
   }
   const ports = []
-  for (const port of listeningPorts()) if (await canConnectTcp(port) || await canConnectTcp(port, '::1')) ports.push(port)
+  // Inside hazbox, its proxy (the box's way to the allowed domains) listens
+  // here; it isn't one of your services.
+  const proxyPort = process.env.HAZBOX === '1' ? +(process.env.HTTPS_PROXY?.match(/^http:\/\/127\.0\.0\.1:(\d+)$/)?.[1] ?? 0) : 0
+  for (const port of listeningPorts()) if (port !== proxyPort && (await canConnectTcp(port) || await canConnectTcp(port, '::1'))) ports.push(port)
   add('sockets', 'services listening on localhost', ports.length > 0, ports.length ? `ports ${ports.join(', ')}` : '')
 
   const root = projectRoot()
