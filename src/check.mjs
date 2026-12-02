@@ -237,7 +237,10 @@ export async function check() {
 
   let netOk = false
   try { await fetch('https://example.com', { method: 'HEAD', signal: AbortSignal.timeout(4000) }); netOk = true } catch {}
-  add('network', 'outbound internet (send data out)', netOk)
+  // Inside hazbox with its proxy, the test above is blocked; say what's left.
+  const limited = sandboxedHome && !netOk && /^http:\/\/127\.0\.0\.1:\d+$/.test(process.env.HTTPS_PROXY ?? '')
+  add('network', limited ? 'outbound internet: only the allowed sites (an account there can still carry data out)' : 'outbound internet (send data out)', netOk)
+  if (limited) items.at(-1).limited = true
 
   return { platform: process.platform, sandboxed: sandboxedHome, items, exposed: items.filter(i => i.exposed).length }
 }
@@ -251,7 +254,7 @@ export async function main(args) {
   console.log(`\nhazbox check: what code running here can reach${r.sandboxed ? ' (inside hazbox)' : ''}\n`)
   for (const i of r.items) {
     if (!i.exposed && i.group === 'files') continue
-    const mark = i.exposed ? red('EXPOSED') : green('blocked')
+    const mark = i.exposed ? red('EXPOSED') : i.limited ? 'limited' : green('blocked')
     console.log(`  ${mark}  ${i.name}${i.exposed && i.detail ? `  (${i.detail})` : ''}`)
   }
   const files = r.items.filter(i => i.group === 'files')

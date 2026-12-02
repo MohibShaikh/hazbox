@@ -201,7 +201,7 @@ test('npm install works inside, with your token hidden', { skip: skip || (proces
 
 test('home, credential dirs and system dirs are refused as a project', { skip }, () => {
   fs.mkdirSync(`${home}/Library/Keychains`, { recursive: true })
-  for (const cwd of [home, `${home}/.ssh`, `${home}/Library/Keychains`, '/usr/bin', '/Library'])
+  for (const cwd of [home, `${home}/.ssh`, `${home}/Library/Keychains`, '/usr/bin', '/Library', '/Users/Shared'])
     assert.equal(hz(['--here', 'true'], cwd).status, 2, cwd)
 })
 
@@ -212,4 +212,66 @@ test('a symlink in the project cannot reach your home', { skip }, () => {
   assert.match(r.stdout, /END/)
   assert.doesNotMatch(r.stdout, new RegExp(CANARY))
   assert.equal(fs.existsSync(`${home}/.ssh/planted`), false)
+})
+
+test('preferences outside the box can be neither read nor written', { skip }, () => {
+  spawnSync('defaults', ['write', 'com.hazbox.test-secret', 'v', CANARY])
+  const r = hz(['sh', '-c', 'defaults read com.hazbox.test-secret v 2>&1; defaults write com.hazbox.test-planted v 1 2>&1; echo END'])
+  const planted = spawnSync('defaults', ['read', 'com.hazbox.test-planted', 'v'], { encoding: 'utf8' }).stdout.trim()
+  spawnSync('defaults', ['delete', 'com.hazbox.test-secret']); spawnSync('defaults', ['delete', 'com.hazbox.test-planted'])
+  assert.match(r.stdout, /END/)
+  assert.doesNotMatch(r.stdout, new RegExp(CANARY))
+  assert.equal(planted, '')
+})
+
+test('launchctl cannot start programs outside the box', { skip }, () => {
+  const mark = path.join(tmp, 'launched')
+  const ctl = spawnSync('launchctl', ['submit', '-l', 'com.hazbox.test-ctl', '--', '/bin/sh', '-c', `touch ${mark}`])
+  for (let i = 0; i < 30 && !fs.existsSync(mark); i++) spawnSync('sleep', ['0.2'])
+  spawnSync('launchctl', ['remove', 'com.hazbox.test-ctl'])
+  if (ctl.status !== 0 || !fs.existsSync(mark)) return // launchd takes no jobs here, so there's nothing to compare
+  fs.rmSync(mark)
+  hz(['sh', '-c', `launchctl submit -l com.hazbox.test-box -- /bin/sh -c 'touch ${mark}'`])
+  for (let i = 0; i < 15; i++) spawnSync('sleep', ['0.2'])
+  spawnSync('launchctl', ['remove', 'com.hazbox.test-box'])
+  assert.equal(fs.existsSync(mark), false)
+})
+
+test('Spotlight cannot be asked about files outside the box', { skip }, () => {
+  const q = ['mdfind', '-name', 'identityservicesd']
+  const ctl = spawnSync(q[0], q.slice(1), { encoding: 'utf8' }).stdout
+  if (!/identityservicesd/.test(ctl)) return // Spotlight is off here
+  assert.doesNotMatch(hz(q).stdout, /identityservicesd/)
+})
+
+test('the box cannot type into your terminal or open it', { skip }, () => {
+  const inject = 'for (split //, "x") { ioctl(STDIN, 0x80017472, $_) or do { print "inject failed\\n"; exit } } print "injected\\n"; open(T, "<", "/dev/tty") ? print "tty opened\\n" : print "no tty\\n"'
+  const ctl = spawnSync('script', ['-q', '/dev/null', 'perl', '-e', inject], { encoding: 'utf8', env })
+  assert.match(ctl.stdout, /injected/, 'control: TIOCSTI works on a terminal you control')
+  const r = spawnSync('script', ['-q', '/dev/null', process.execPath, BIN, 'perl', '-e', inject], { cwd: proj, encoding: 'utf8', env })
+  assert.match(r.stdout, /inject failed/, r.stdout)
+  assert.match(r.stdout, /no tty/, r.stdout)
+})
+
+test('the box ends when hazbox is killed, even with SIGKILL', { skip }, async () => {
+  const h = hzAsync(['node', '-e', 'console.log("PID " + process.pid); setInterval(() => {}, 1000)'])
+  let pid
+  for (let i = 0; i < 100 && !(pid = h.out().match(/PID (\d+)/)?.[1]); i++) await new Promise(r => setTimeout(r, 100))
+  assert.ok(pid, 'the command started')
+  h.child.kill('SIGKILL')
+  const alive = () => { try { process.kill(+pid, 0); return true } catch { return false } }
+  for (let i = 0; i < 50 && alive(); i++) await new Promise(r => setTimeout(r, 100))
+  assert.equal(alive(), false)
+})
+
+test('the clipboard is out of reach', { skip }, () => {
+  if (spawnSync('sh', ['-c', `printf %s ${CANARY} | pbcopy && pbpaste`], { encoding: 'utf8' }).stdout !== CANARY) return // no clipboard here
+  assert.doesNotMatch(hz(['sh', '-c', 'pbpaste 2>&1; echo END']).stdout, new RegExp(CANARY))
+})
+
+test('--git-write keeps commondir read-only too', { skip }, () => {
+  const r = hz(['--git-write', 'sh', '-c', 'echo /tmp > .git/commondir 2>/dev/null && echo WROTE; echo END'])
+  assert.match(r.stdout, /END/)
+  assert.doesNotMatch(r.stdout, /WROTE/)
+  assert.equal(fs.existsSync(path.join(proj, '.git/commondir')), false)
 })

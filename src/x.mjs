@@ -2,7 +2,7 @@
 // then runs that exact version inside the box.
 import readline from 'node:readline/promises'
 import os from 'node:os'
-import { run, findProject, HazboxError } from './run.mjs'
+import { run as runBox, findProject, HazboxError } from './run.mjs'
 
 const DAY = 86400e3
 
@@ -79,10 +79,18 @@ export const clean = v => typeof v === 'string' ? v.replace(/[\x00-\x1f\x7f-\x9f
 
 const size = n => n == null ? '?' : n > 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.round(n / 1e3)} kB`
 
-export async function main(argv) {
-  const f = { yes: false, json: false, offline: false, here: false }
+const X_HELP = `hazbox x [-y] [--json] [--offline] [--here] <package>[@version] [args...]
+
+Shows who published the package, when, and its size, then runs it with npx
+in the box after you say yes. Run options (--allow, --open-net, --env, ...)
+go before x: hazbox --allow api.example.com x some-cli
+`
+
+export async function main(argv, run = {}) {
+  const f = { yes: false, json: false, offline: !!run.offline, here: !!run.here }
   while (argv[0]?.startsWith('-')) {
     const a = argv.shift()
+    if (a === '-h' || a === '--help') { process.stdout.write(X_HELP); return 0 }
     if (a === '-y' || a === '--yes') f.yes = true
     else if (a === '--json') f.json = true
     else if (a === '--offline') f.offline = true
@@ -103,7 +111,7 @@ export async function main(argv) {
   published  ${c.published ?? '?'}${c.ageDays !== null ? ` (${c.ageDays}d ago)` : ''} by ${c.publisher ?? '?'}
   usage      ${c.weeklyDownloads?.toLocaleString('en-US') ?? '?'} downloads/week · ${size(c.unpackedSize)} · ${c.dependencies} deps
   source     ${src} · ${c.repository ?? 'no repo listed'}
-  it gets    ${boxed ? `this project only · no secrets · network: ${f.offline ? 'none' : 'yes'}` : `NOT SANDBOXED (hazbox runs commands on Linux and macOS only)`}
+  it gets    ${boxed ? `this project only · no secrets · network: ${f.offline ? 'none' : run.openNet ? 'all' : 'allowed sites only'}` : `NOT SANDBOXED (hazbox runs commands on Linux and macOS only)`}
 ${c.warnings.length ? c.warnings.map(x => `  ⚠ ${x}`).join('\n') : '  no warnings'}
 
 `)
@@ -115,5 +123,6 @@ ${c.warnings.length ? c.warnings.map(x => `  ⚠ ${x}`).join('\n') : '  no warni
     rl.close()
     if (ans !== 'y' && ans !== 'yes') return 1
   }
-  return run(['npx', '--yes', `${c.package}@${c.version}`, ...argv], { offline: f.offline, here: f.here })
+  // npx --offline: use the cache only, instead of retrying the network.
+  return runBox(['npx', '--yes', ...(f.offline ? ['--offline'] : []), `${c.package}@${c.version}`, ...argv], { ...run, offline: f.offline, here: f.here })
 }

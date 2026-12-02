@@ -90,7 +90,7 @@ export function findProject(cwd, HOME, here = false) {
   if (!project) {
     throw new HazboxError(`${cwd} doesn't look like a project (no git repo or project file such as package.json). Run from a project, or pass --here to use this folder.`)
   }
-  if (['/tmp', '/var/tmp', '/dev/shm', '/private/tmp', '/private/var/tmp'].includes(project)) throw new HazboxError(`refusing to expose ${project}: it's shared by every program on this machine. Make a folder inside it.`)
+  if (['/tmp', '/var/tmp', '/dev/shm', '/private/tmp', '/private/var/tmp', '/Users/Shared'].includes(project)) throw new HazboxError(`refusing to expose ${project}: it's shared by every program on this machine. Make a folder inside it.`)
   // Where drives get mounted: a drive plugged in later would land inside.
   if (['/mnt', '/media', '/Volumes', path.join('/media', os.userInfo().username)].includes(project)) throw new HazboxError(`refusing to expose ${project}: drives get mounted there. Use a folder on the drive instead.`)
   if (project === '/' || within(home, project)) throw new HazboxError(`refusing to expose ${project}: it contains your home directory`)

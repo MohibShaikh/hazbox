@@ -19,9 +19,13 @@ export const DEFAULT_ALLOW = [
   'proxy.golang.org', 'sum.golang.org', 'rubygems.org', 'index.rubygems.org', 'repo.maven.apache.org', 'repo1.maven.org',
   // Git hosts: code and release downloads
   'github.com', 'codeload.github.com', 'objects.githubusercontent.com', 'raw.githubusercontent.com', 'release-assets.githubusercontent.com',
-  'gitlab.com', 'bitbucket.org',
+  'gitlab.com', 'bitbucket.org', 'api.github.com', 'npm.pkg.github.com',
+  // Downloads that installs and builds fetch: fonts (Next.js), Prisma
+  // engines, Playwright browsers
+  'fonts.googleapis.com', 'fonts.gstatic.com', 'binaries.prisma.sh', 'cdn.playwright.dev', 'playwright.download.prss.microsoft.com',
   // Coding agents
   'api.anthropic.com', 'claude.ai', 'console.anthropic.com', 'statsig.anthropic.com', 'api.openai.com', 'chatgpt.com', 'auth.openai.com',
+  'generativelanguage.googleapis.com',
 ]
 const PORTS = new Set([80, 443])
 
@@ -35,6 +39,12 @@ export function userAllow() {
 }
 
 export function validDomain(d) { return /^\.?([a-z0-9-]+\.)*[a-z0-9-]+$/i.test(d) && d.length < 254 }
+// What --allow takes: a domain, or a URL to take the domain from.
+export function domainOf(s) {
+  const t = s.trim().toLowerCase()
+  if (/^[a-z][a-z0-9+.-]*:\/\//.test(t)) { try { return new URL(t).hostname } catch { return '' } }
+  return t
+}
 
 export function allowed(host, list) {
   const h = host.toLowerCase().replace(/\.$/, '')

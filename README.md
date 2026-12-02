@@ -17,7 +17,7 @@ npm i -g hazbox                      # Node 18.17+
 sudo apt install bubblewrap passt    # Linux only; dnf and pacman have both too
 hazbox npm install
 hazbox npm run dev
-hazbox claude
+hazbox claude                        # log in once inside: your real login stays hidden
 ```
 
 `hazbox check` prints names only, never contents. On my laptop it found 29 things. Inside the box it finds none.
@@ -40,7 +40,7 @@ Every item above has a test that plants fake secrets, and each test fails when i
 
 - **Allowed sites can still carry data out.** Code with its own npm or GitHub account could publish or push the project's files, `.env` included, to one of them. It can't send them to a server of its own.
 - **Files inside the project are fair game**, including `.vscode/` settings and `.claude/settings.json` hooks that your tools run later.
-- **On macOS the box hides less than on Linux.** It uses Apple's built-in sandbox: names of files in your home are visible (not their contents), and servers listening on all interfaces are reachable. [The differences →](https://github.com/MohibShaikh/hazbox/blob/main/docs/DETAILS.md#macos)
+- **On macOS the box hides a little less than on Linux.** It uses Apple's built-in sandbox: your other processes are visible (not their environment), and a process that starts its own session can outlive hazbox, still sandboxed. [The differences →](https://github.com/MohibShaikh/hazbox/blob/main/docs/DETAILS.md#macos)
 - **Linux on x86-64 or arm64, and macOS.** No Windows.
 - **It is not a VM.** A kernel exploit gets out of it, as it gets out of any container.
 - **A server in the box that listens on all interfaces is reachable from your network**, as it would be without hazbox.

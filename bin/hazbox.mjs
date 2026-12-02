@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs'
 import { HazboxError, run } from '../src/run.mjs'
-import { validDomain } from '../src/proxy.mjs'
+import { validDomain, domainOf } from '../src/proxy.mjs'
 
 const HELP = `hazbox: run commands and agents where they can see your project and nothing else.
 
@@ -49,11 +49,12 @@ async function main(argv) {
     if (a === '--offline') opts.offline = true
     else if (a === '--env') {
       const name = rest.shift()
+      if (name?.includes('=')) throw new HazboxError(`--env takes a name, not a value: values on a command line are readable by every user on this machine. Set it in your shell first, then pass the name: ${name.split('=')[0]}=... hazbox --env ${name.split('=')[0]} <command>`)
       if (!name || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new HazboxError('--env needs a variable name')
       opts.extraEnv.push(name)
     }
     else if (a === '--allow') {
-      const ds = (rest.shift() ?? '').toLowerCase().split(',')
+      const ds = (rest.shift() ?? '').split(',').map(domainOf)
       if (!ds.every(validDomain)) throw new HazboxError('--allow needs a domain or domains, like --allow api.stripe.com or --allow .example.com')
       opts.allow.push(...ds)
     }
@@ -68,6 +69,8 @@ async function main(argv) {
     else throw new HazboxError(`unknown option ${a}`)
   }
   if (!rest.length) throw new HazboxError('no command given. Try: hazbox npm install')
+  // hazbox --offline x pkg: run options before x apply to it.
+  if (rest[0] === 'x') return (await import('../src/x.mjs')).main(rest.slice(1), opts)
   return run(rest, opts)
 }
 

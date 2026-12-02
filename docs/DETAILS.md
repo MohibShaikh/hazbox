@@ -104,43 +104,28 @@ Read these before you trust it.
 
 ## macOS
 
-On macOS, hazbox uses the sandbox built into the system (`sandbox-exec`), so there's nothing to install. The kernel checks every file open, socket connect and system service lookup against a profile hazbox writes for the project. It checks the real path after symlinks, so a symlink in the project can't point the box at your home.
+On macOS, hazbox uses the sandbox built into the system (`sandbox-exec`), so there's nothing to install. The kernel checks every file open, socket connect and system service lookup against a profile hazbox writes for the project. It checks the real path, so a symlink, a hard link or another path to the same file (`/System/Volumes/Data/...`, `/.vol/...`) doesn't get around it.
 
-What it blocks, each with a test that runs on GitHub's macOS 14 and current macOS machines:
+What it blocks, each with a test that runs on GitHub's macOS 15 machines, Apple Silicon and Intel:
 
-- **Your home, other users' homes, mounted drives and the shared temp folders.** The box gets its own home and temp folder per project, as on Linux.
+- **Your home, other users' homes, mounted drives and the shared temp folders**, names and contents. The box gets its own home and temp folder per project, as on Linux.
 - **Writes anywhere except the project and the box's own home.** Toolchains in your home (nvm, `~/.cargo/bin` and the like) run but can't be changed.
-- **The keychain, the clipboard, and starting programs outside the box** with `open` or Apple Events.
-- **Unix sockets** (ssh-agent, Docker) and **your localhost**, except ports you pass with `--localhost`.
-- **Signals to your other processes**, secret env vars, `.git` writes (`--git-write` works as on Linux).
+- **The keychain, the clipboard, app preferences (`defaults`), Spotlight, and starting programs outside the box** with `open`, `launchctl` or Apple Events.
+- **Typing into your terminal.** The box runs in a session of its own, so it can't push keystrokes into your shell or open `/dev/tty`; it still reads and writes the terminal as usual.
+- **The network**, as on Linux: only the allowed sites, through hazbox's proxy. Unix sockets (ssh-agent, Docker) and your localhost are blocked, except ports you pass with `--localhost`.
+- **Signals to your other processes**, secret env vars, and `.git` writes (`--git-write` works as on Linux).
+- **The box ends with hazbox**, even if hazbox is killed with SIGKILL.
 
 Where it's weaker than Linux:
 
-- **File and folder names in your home are visible**, along with sizes and dates. Contents aren't. Programs need the names to find their way to the project.
-- **A server on your machine that listens on all interfaces is reachable** through your machine's network address. macOS can block only localhost by address; on Linux, pasta blocks every address of the machine.
-- **Your other processes are visible** (`ps`), though the box can't signal them. Their env vars stay private, as macOS keeps them from other programs anyway.
-- **Typing into your terminal isn't blocked.** On Linux a seccomp filter stops it; macOS has no equivalent hazbox can use.
-- **The box doesn't read your npm cache.** Its npm cache starts empty in each project's box home, so the first install there downloads everything.
+- **File names elsewhere on the system are visible**, outside your home and the other blocked folders: `/Applications`, `/opt/homebrew` and the like, read-only, as for any program.
+- **Your other processes are visible** (`ps`), though the box can't signal them or read their environment.
+- **With `--open-net`, a server on your machine that listens on all interfaces is reachable** through your machine's network address. macOS can block only localhost by address; on Linux, pasta blocks every address of the machine.
+- **A process in the box that starts a session of its own survives hazbox.** It stays inside the sandbox.
+- **Programs that open `/dev/tty`**, such as ssh or gpg asking for a passphrase, can't in the box.
+- **The box doesn't read your npm cache.** Its npm cache starts empty in each project's box home, so the first install there downloads everything. pnpm's store under `~/Library/pnpm` is readable, as on Linux.
 - **Agents don't get your instructions and skills** (`~/.claude/CLAUDE.md` and the rest); Linux mounts them read-only. Logging an agent in inside the box is untested on macOS.
 - **Apple has marked `sandbox-exec` deprecated** for years. It still ships in current macOS and the tests run on every change, but Apple could change it.
-
-## Network
-
-Unless you pass `--open-net` or `--offline`, the box reaches only these sites, through a proxy hazbox runs outside it:
-
-- package registries: npm, yarn, JSR, PyPI, crates.io, the Go module proxy, RubyGems, Maven Central, and nodejs.org for native module headers
-- git hosts: GitHub (including release downloads), GitLab, Bitbucket
-- coding agents: the Anthropic and OpenAI APIs and their login pages
-
-The box has no other route out: on Linux, pasta's network has no routes except to the proxy; on macOS, the sandbox profile denies every connection except to it. A tool that ignores the proxy settings gets no network. The proxy also refuses any allowed name that resolves to an address on your machine or your network.
-
-When the box tries a site that isn't allowed, hazbox prints it once, with the flag that allows it:
-
-```
-hazbox: blocked a connection to api.stripe.com:443: api.stripe.com is not on the allowed list. To allow it: hazbox --allow api.stripe.com <command>, or add it to ~/.config/hazbox/allow.
-```
-
-`--allow .example.com` allows example.com and its subdomains. `~/.config/hazbox/allow` holds your permanent additions, one per line; the box can't read or change it.
 
 ## Install
 

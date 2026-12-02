@@ -3,7 +3,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import net from 'node:net'
-import { allowed, localAddress, validDomain, startProxy } from '../src/proxy.mjs'
+import { allowed, localAddress, validDomain, domainOf, startProxy } from '../src/proxy.mjs'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+const BIN = fileURLToPath(new URL('../bin/hazbox.mjs', import.meta.url))
 
 test('allowed: exact names, and subdomains only with a leading dot', () => {
   const list = ['registry.npmjs.org', '.example.com']
@@ -21,6 +24,20 @@ test('local and private addresses are refused, public ones are not', () => {
     assert.equal(localAddress(ip), true, ip)
   for (const ip of ['1.1.1.1', '104.16.0.1', '172.32.0.1', '2606:4700::1111', '::ffff:8.8.8.8'])
     assert.equal(localAddress(ip), false, ip)
+})
+
+test('--allow takes a URL too, and keeps only its domain', () => {
+  assert.equal(domainOf('https://API.stripe.com/v1/charges'), 'api.stripe.com')
+  assert.equal(domainOf('api.stripe.com'), 'api.stripe.com')
+})
+
+test('CLI: --env NAME=value explains why not; x --help works; run options before x reach it', () => {
+  const env = spawnSync(process.execPath, [BIN, '--env', 'FOO=bar', 'true'], { encoding: 'utf8' })
+  assert.equal(env.status, 2)
+  assert.match(env.stderr, /FOO=\.\.\. hazbox --env FOO/)
+  assert.match(spawnSync(process.execPath, [BIN, 'x', '--help'], { encoding: 'utf8' }).stdout, /hazbox x \[-y\]/)
+  const x = spawnSync(process.execPath, [BIN, '--offline', 'x', '--help'], { encoding: 'utf8' })
+  assert.equal(x.status, 0, x.stderr)
 })
 
 test('--allow takes domains only', () => {

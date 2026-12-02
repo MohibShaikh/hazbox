@@ -34,7 +34,12 @@ const MACH_DENY = [
   'com.apple.pasteboard.1',
   'com.apple.coreservices.launchservicesd', 'com.apple.coreservices.quarantine-resolver', 'com.apple.lsd.mapdb', 'com.apple.lsd.modifydb', 'com.apple.lsd.open',
   'com.apple.coreservices.appleevents', 'com.apple.ScriptEditor.launchd',
+  // Preferences: cfprefsd reads and writes every app's settings outside the
+  // box. Without it, apps fall back to the files, which sit in your home.
+  'com.apple.cfprefsd.agent', 'com.apple.cfprefsd.daemon',
 ]
+// Spotlight answers queries about files the box can't read.
+const MACH_DENY_REGEX = ['^com\\.apple\\.metadata\\.']
 
 // A string in a sandbox profile.
 const q = s => `"${s.replace(/[\\"]/g, c => '\\' + c)}"`
@@ -59,7 +64,7 @@ export function macProfile({ home, project, fakeHome, fakeTmp, readOnly = [], gi
   // with --git-write.
   if (git && gitWrite) writable.push(...git.dirs.filter(g => !within(g, project)))
   L.push('(deny file-write*)')
-  L.push(`(allow file-write* ${writable.map(sub).join(' ')} ${['/dev/null', '/dev/zero', '/dev/dtracehelper', '/dev/ptmx'].map(lit).join(' ')} (regex #"^/dev/tty") (regex #"^/dev/fd/"))`)
+  L.push(`(allow file-write* ${writable.map(sub).join(' ')} ${['/dev/null', '/dev/zero', '/dev/dtracehelper', '/dev/ptmx', '/dev/tty'].map(lit).join(' ')} (regex #"^/dev/fd/"))`)
   if (git) {
     const { dotgit, dirs } = git
     if (!gitWrite) {
@@ -71,7 +76,7 @@ export function macProfile({ home, project, fakeHome, fakeTmp, readOnly = [], gi
       const own = dirs.find(x => dirs.some(g => g !== x && within(x, path.join(g, 'worktrees'))))
       const deny = [lit(dotgit)]
       for (const g of dirs) {
-        deny.push(sub(path.join(g, 'hooks')), lit(path.join(g, 'config')), lit(path.join(g, 'config.worktree')), sub(path.join(g, 'modules')))
+        deny.push(sub(path.join(g, 'hooks')), lit(path.join(g, 'config')), lit(path.join(g, 'config.worktree')), lit(path.join(g, 'commondir')), sub(path.join(g, 'modules')))
         if (g !== dotgit) deny.push(lit(g))
         if (g !== own) deny.push(`(require-all ${sub(path.join(g, 'worktrees'))} ${own ? not([own]) : ''})`)
       }
@@ -93,7 +98,7 @@ export function macProfile({ home, project, fakeHome, fakeTmp, readOnly = [], gi
     L.push('(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))')
     for (const p of localPorts) L.push(`(allow network-outbound (remote ip "localhost:${p}"))`)
   }
-  L.push(`(deny mach-lookup ${MACH_DENY.map(n => `(global-name ${q(n)})`).join(' ')})`)
+  L.push(`(deny mach-lookup ${MACH_DENY.map(n => `(global-name ${q(n)})`).join(' ')} ${MACH_DENY_REGEX.map(r => `(global-name-regex #"${r}")`).join(' ')})`)
   L.push('(deny appleevent-send)')
   L.push('(deny signal)', '(allow signal (target same-sandbox))')
   return L.join('\n') + '\n'
@@ -159,6 +164,8 @@ exit $s
   for (const k of [...ENV_ALLOW, ...(opts.extraEnv ?? [])]) if (env[k] != null) boxEnv[k] = env[k]
   if (proxy) Object.assign(boxEnv, proxyEnv(proxy.port, bins, boxEnv.NODE_OPTIONS))
   if (!(opts.extraEnv ?? []).includes('NPM_CONFIG_UPDATE_NOTIFIER')) boxEnv.NPM_CONFIG_UPDATE_NOTIFIER = 'false'
+  // pnpm keeps its store in its own (read-only) home; give it one in the box home.
+  boxEnv.npm_config_store_dir = path.join(fakeHome, '.pnpm-store')
   const gitConf = k => { const r = spawnSync('git', ['config', k], { cwd: project, encoding: 'utf8' }); return r.status === 0 ? r.stdout.trim() : '' }
   const name = gitConf('user.name'), email = gitConf('user.email')
   if (name) Object.assign(boxEnv, { GIT_AUTHOR_NAME: name, GIT_COMMITTER_NAME: name })
@@ -172,16 +179,26 @@ exit $s
   try { fds = fs.readdirSync('/dev/fd').map(Number).filter(n => n > 2 && n < 1024) } catch {}
   for (let n = 3; n <= Math.max(2, ...fds); n++) stdio.push('ignore')
 
+  // The box runs in a session of its own, so your terminal isn't its
+  // controlling terminal: it can't open /dev/tty or push keystrokes into
+  // your shell's input (TIOCSTI), which your shell would run after hazbox
+  // exits. It still reads and writes the terminal through stdin and stdout.
+  // The terminal's signals (Ctrl-C, window size) reach hazbox, which passes
+  // them on; and when the command ends or hazbox goes, the whole box goes.
   return new Promise(resolve => {
-    const child = spawn(SANDBOX_EXEC, ['-f', profileFile, ...cmd], { stdio, env: boxEnv, cwd: fs.realpathSync(opts.cwd ?? process.cwd()) })
-    const done = code => { proxy?.close(); fs.rmSync(profileFile, { force: true }); resolve(code) }
-    const tty = process.stdin.isTTY
+    const child = spawn(SANDBOX_EXEC, ['-f', profileFile, ...cmd], { stdio, env: boxEnv, cwd: fs.realpathSync(opts.cwd ?? process.cwd()), detached: true })
+    // A watchdog outside the box holds a pipe from hazbox; when hazbox
+    // exits for any reason, SIGKILL included, the pipe closes and it kills
+    // the box. The box can't signal it (signals outside the box are denied).
+    const dog = spawn('/bin/sh', ['-c', 'read _; kill -KILL -- "-$1" 2>/dev/null', 'sh', String(child.pid)], { stdio: ['pipe', 'ignore', 'ignore'], detached: true })
+    dog.unref()
+    dog.stdin.on('error', () => {})
+    const killAll = () => { try { process.kill(-child.pid, 'SIGKILL') } catch {} }
+    process.on('exit', killAll)
+    const done = code => { killAll(); dog.kill(); proxy?.close(); fs.rmSync(profileFile, { force: true }); resolve(code) }
     let forwarded = null
-    const fwd = sig => { forwarded = sig; try { child.kill(sig) } catch {} }
-    process.on('SIGINT', tty ? () => {} : () => fwd('SIGINT'))
-    process.on('SIGQUIT', tty ? () => {} : () => fwd('SIGQUIT'))
-    process.on('SIGTERM', fwd)
-    process.on('SIGHUP', fwd)
+    const fwd = sig => { if (sig !== 'SIGWINCH') forwarded = sig; try { process.kill(-child.pid, sig) } catch {} }
+    for (const sig of ['SIGINT', 'SIGQUIT', 'SIGTERM', 'SIGHUP', 'SIGWINCH']) process.on(sig, () => fwd(sig))
     child.on('error', e => { console.error(`hazbox: ${e.message}`); done(127) })
     child.on('exit', (code, sig) => {
       sig ??= code === 0 ? forwarded : null
