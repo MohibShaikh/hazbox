@@ -81,6 +81,24 @@ hazbox never reads, stores or forwards your agent login. The box can't see `~/.c
 
 Turn off the agent's own sandbox. On Ubuntu 26.04, AppArmor stops a bubblewrap sandbox from starting inside another one, so Codex refuses to run commands until you use `--dangerously-bypass-approvals-and-sandbox`. hazbox is the sandbox there. Claude Code's sandbox is off by default.
 
+## Several agents at once
+
+Each worker runs as its own `hazbox <command>`, and the exit code, stdout and stderr pass through unchanged, with or without a terminal. A worker killed by a signal exits with 128 plus the signal number. On SIGTERM, hazbox passes the signal on and kills the box 5 s later if the worker ignores it. hazbox's own refusals exit with 2 and print a line starting with `hazbox:`.
+
+For parallel agents on one repo, give each a git worktree beside the main checkout, not inside it:
+
+```sh
+git worktree add ../app-agent-1 -b agent-1
+cd ../app-agent-1 && hazbox --git-write claude
+```
+
+Things to know:
+
+- **Boxes of one project share its box home** (`~/.local/share/hazbox/projects/<hash>`), so two workers in the same folder see each other's caches and agent logins. Separate worktrees are separate projects.
+- **A box doesn't start while a box for a folder containing its project is running**, or, with `--git-write`, while a box that can write its git dir is running. Code in the first box could otherwise swap the second box's folders for links while it starts. So don't nest worktrees inside the main checkout, and don't run `--git-write` in the main checkout next to worktree workers.
+- **Worktrees share their branches.** With `--git-write`, a worker can move any branch of the repo, not just its own, as git allows any worktree to.
+- **Each blocked site is printed once on stderr**, as a line starting with `hazbox: blocked a connection to`.
+
 ## Limits
 
 Read these before you trust it.

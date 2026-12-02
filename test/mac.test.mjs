@@ -245,9 +245,10 @@ test('Spotlight cannot be asked about files outside the box', { skip }, () => {
 })
 
 test('the box cannot type into your terminal or open it', { skip }, () => {
-  const inject = 'for (split //, "x") { ioctl(STDIN, 0x80017472, $_) or do { print "inject failed\\n"; exit } } print "injected\\n"; open(T, "<", "/dev/tty") ? print "tty opened\\n" : print "no tty\\n"'
-  // script gives the command a terminal of its own, as a terminal window would.
-  const viaScript = (...cmd) => spawnSync('/bin/sh', ['-c', 'script -q /dev/null "$@" < /dev/null', 'sh', ...cmd], { cwd: proj, encoding: 'utf8', env: { ...env, TERM: 'xterm' } })
+  const inject = 'my $ok = 1; for (split //, "x") { ioctl(STDIN, 0x80017472, $_) or do { print "inject failed: $!\\n"; $ok = 0; last } } print "injected\\n" if $ok; open(T, "<", "/dev/tty") ? print "tty opened\\n" : print "no tty\\n"'
+  // script gives a shell a terminal of its own, as a terminal window would;
+  // the command runs under that shell.
+  const viaScript = (...cmd) => spawnSync('/bin/sh', ['-c', 'script -q /dev/null /bin/sh -c \'"$@"; sleep 1\' sh "$@" < /dev/null', 'sh', ...cmd], { cwd: proj, encoding: 'utf8', env: { ...env, TERM: 'xterm' } })
   const ctl = viaScript('perl', '-e', inject)
   assert.match(ctl.stdout, /injected/, `control: TIOCSTI works on a terminal you control: ${JSON.stringify(ctl)}`)
   const r = viaScript(process.execPath, BIN, 'perl', '-e', inject)
