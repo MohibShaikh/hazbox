@@ -141,7 +141,9 @@ export function proxyEnv(port, bins = [], nodeOptions = '') {
     npm_config_proxy: url, npm_config_https_proxy: url, NODE_USE_ENV_PROXY: '1',
   }
   const node = bins.map(d => path.join(d, 'node')).find(p => fs.existsSync(p))
-  const v = node && spawnSync(node, ['-v'], { encoding: 'utf8', env: {}, timeout: 5000 }).stdout?.match(/^v(\d+)\.(\d+)/)
+  // Usually the box runs the node hazbox runs on; ask any other one.
+  const same = node && (() => { try { return fs.realpathSync(node) === fs.realpathSync(process.execPath) } catch { return false } })()
+  const v = node && (same ? process.version : spawnSync(node, ['-v'], { encoding: 'utf8', env: {}, timeout: 5000 }).stdout)?.match(/^v(\d+)\.(\d+)/)
   if (v && (+v[1] > 20 || (+v[1] === 20 && +v[2] >= 11))) env.NODE_OPTIONS = `${nodeOptions} --disable-warning=UNDICI-EHPA`.trim()
   return env
 }

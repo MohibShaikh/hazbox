@@ -41,7 +41,7 @@ jobs:
       - name: where passt is installed, the pasta network test ran and passed
         if: matrix.os != 'ubuntu-22.04'
         run: |
-          grep -E '^ok .* pasta: the internet works' test.log
+          grep -E '^ok .* pasta, --open-net: the internet works' test.log && grep -E '^ok .* network: only allowed domains' test.log
       - name: leak check inside the box reports nothing but network
         run: bash scripts/ci-leak-check.sh
 

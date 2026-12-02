@@ -18,10 +18,10 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { spawn, spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { DEFAULT_ALLOW, userAllow, startProxy, proxyEnv, blockReporter } from './proxy.mjs'
 import {
-  HazboxError, ENV_ALLOW, TOOL_DIRS, findProject, dataDir, stateDir, ownDir, gitDirs, findGit, within, readTrim,
+  HazboxError, ENV_ALLOW, TOOL_DIRS, gitIdentity, findProject, dataDir, stateDir, ownDir, gitDirs, findGit, within, readTrim,
 } from './run.mjs'
 
 const SANDBOX_EXEC = '/usr/bin/sandbox-exec'
@@ -166,8 +166,7 @@ exit $s
   if (!(opts.extraEnv ?? []).includes('NPM_CONFIG_UPDATE_NOTIFIER')) boxEnv.NPM_CONFIG_UPDATE_NOTIFIER = 'false'
   // pnpm keeps its store in its own (read-only) home; give it one in the box home.
   boxEnv.npm_config_store_dir = path.join(fakeHome, '.pnpm-store')
-  const gitConf = k => { const r = spawnSync('git', ['config', k], { cwd: project, encoding: 'utf8' }); return r.status === 0 ? r.stdout.trim() : '' }
-  const name = gitConf('user.name'), email = gitConf('user.email')
+  const { name, email } = gitIdentity(project)
   if (name) Object.assign(boxEnv, { GIT_AUTHOR_NAME: name, GIT_COMMITTER_NAME: name })
   if (email) Object.assign(boxEnv, { GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_EMAIL: email })
 

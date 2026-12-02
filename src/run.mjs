@@ -46,6 +46,13 @@ function git(args, cwd) {
   return r.status === 0 ? r.stdout.trim() : ''
 }
 
+// user.name and user.email in one git call.
+export function gitIdentity(cwd) {
+  const out = git(['config', '--get-regexp', '^user\\.(name|email)$'], cwd)
+  const get = k => out.split('\n').filter(l => l.startsWith(`user.${k} `)).pop()?.slice(k.length + 6) ?? ''
+  return { name: get('name'), email: get('email') }
+}
+
 export function within(p, dir) { return p === dir || p.startsWith(dir + path.sep) }
 export function exists(p) { try { fs.lstatSync(p); return true } catch { return false } }
 export function readTrim(p) { try { return fs.readFileSync(p, 'utf8').trim() } catch { return '' } }
@@ -246,8 +253,7 @@ exit $s
   if (!extraEnv.includes('NPM_CONFIG_UPDATE_NOTIFIER')) boxEnv.NPM_CONFIG_UPDATE_NOTIFIER = 'false'
   // Commits made inside keep your identity without exposing ~/.gitconfig
   // (which can hold credential helpers and include other files).
-  const name = git(['config', 'user.name'], project)
-  const email = git(['config', 'user.email'], project)
+  const { name, email } = gitIdentity(project)
   if (name) Object.assign(boxEnv, { GIT_AUTHOR_NAME: name, GIT_COMMITTER_NAME: name })
   if (email) Object.assign(boxEnv, { GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_EMAIL: email })
   if (offline) a.push('--unshare-net')
@@ -500,7 +506,7 @@ export async function run(cmd, opts = {}) {
   if (!opts.offline && !opts.openNet) {
     try { proxy = await startProxy({ allow: [...DEFAULT_ALLOW, ...userAllow(), ...(opts.allow ?? [])], onBlock: blockReporter() }) } catch (e) { claim?.release(); reg.release(); throw e }
     Object.assign(boxEnv, proxyEnv(proxy.port, boxEnv.PATH.split(':').filter(d => !d.startsWith('/run/')), boxEnv.NODE_OPTIONS))
-    if (!pasta) noticeOnce('no-netlimit', `hazbox: without pasta, the box's network can't be limited to the allowed domains; only programs that use the proxy settings are limited. ${NO_PASST.split('\n')[1] ?? ''}`)
+    if (!pasta) noticeOnce('no-netlimit', `hazbox: without pasta, the box's network can't be limited to the allowed domains; only programs that use the proxy settings are limited. ${info.pastaError ? '`hazbox check` shows how to fix pasta here.' : NO_PASST.split('\n')[1] ?? ''}`)
   }
 
   // fd 3: the seccomp filter, which bwrap reads before running cmd.
