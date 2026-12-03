@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs'
-import { HazboxError, run, checkOptions, openEventsFile } from '../src/run.mjs'
+import { HazboxError, run, checkOptions, openEventsFor } from '../src/run.mjs'
 import { validDomain, domainOf } from '../src/proxy.mjs'
 
 const HELP = `hazbox: run commands and agents where they can see your project and nothing else.
@@ -21,9 +21,9 @@ Run options (before the command):
                      .example.com allows its subdomains too). Also read from ~/.config/hazbox/allow
   --allow-only DOMAIN  allow only these domains, instead of the defaults plus them (repeatable, or a,b)
   --open-net         let the box reach the whole internet, not only the allowed domains
-  --events-file FILE append what hazbox does (start, blocked sites, errors, exit) to FILE as
-                     JSON lines, apart from the command's output. FILE must be in a folder no box
-                     can be given, such as ~/.cache/hazbox-events
+  --events-fd N      write what hazbox does (start, blocked sites, errors, exit) to open fd N as
+                     JSON lines, apart from the command's output: hazbox --events-fd 3 ... 3>ev.jsonl
+  --events-id NAME   the same, to ~/.local/share/hazbox/events/NAME.jsonl
   --git-write        allow git commits inside (hooks and config stay read-only)
   --here             use exactly this folder as the project, even inside a bigger one
 
@@ -51,9 +51,10 @@ async function main(argv) {
   const opts = cliOpts
   const rest = [...argv]
   if (rest[0] === 'run') rest.shift()
+  let ended = false
   while (rest[0]?.startsWith('--')) {
     const a = rest.shift()
-    if (a === '--') break
+    if (a === '--') { ended = true; break }
     if (a === '--offline') opts.offline = true
     else if (a === '--env') {
       const name = rest.shift()
@@ -68,11 +69,16 @@ async function main(argv) {
       if (a === '--allow-only') opts.allowOnly = true
       else opts.allowAdded = true
     }
-    else if (a === '--events-file') {
-      const f = rest.shift()
-      if (!f) throw new HazboxError('--events-file needs a file path')
-      // As typed: a .. in it is refused, not resolved away.
-      opts.eventsFile = f
+    else if (a === '--events-fd') {
+      const n = rest.shift() ?? ''
+      // 0-2 are the box's own stdin, stdout and stderr.
+      if (!/^\d+$/.test(n) || +n < 3) throw new HazboxError('--events-fd needs an open file descriptor number of 3 or more, like --events-fd 3 (with 3>events.jsonl)')
+      opts.eventsFd = +n
+    }
+    else if (a === '--events-id') {
+      const id = rest.shift() ?? ''
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id)) throw new HazboxError('--events-id needs a name of letters, digits, dot, dash or underscore, like --events-id worker-1')
+      opts.eventsId = id
     }
     else if (a === '--open-net') opts.openNet = true
     else if (a === '--here') opts.here = true
@@ -85,12 +91,13 @@ async function main(argv) {
     else throw new HazboxError(`unknown option ${a}`)
   }
   if (!rest.length) throw new HazboxError('no command given. Try: hazbox npm install')
-  // Checked and opened before anything else, so every later refusal is
-  // logged, and nothing is ever written where a box could write.
-  if (opts.eventsFile) opts.emit = openEventsFile(opts.eventsFile)
+  if (opts.eventsFd != null && opts.eventsId) throw new HazboxError('--events-fd and --events-id both say where events go; pick one')
+  // Opened before anything else, so every later refusal is logged.
+  opts.emit = openEventsFor(opts)
   checkOptions(opts)
-  // hazbox --offline x pkg: run options before x apply to it.
-  if (rest[0] === 'x') return (await import('../src/x.mjs')).main(rest.slice(1), opts)
+  // hazbox --offline x pkg: run options before x apply to it. After --, x is
+  // a command named x.
+  if (rest[0] === 'x' && !ended) return (await import('../src/x.mjs')).main(rest.slice(1), opts)
   return run(rest, opts)
 }
 

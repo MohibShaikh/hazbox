@@ -300,7 +300,7 @@ test('a command that ignores SIGTERM is killed 5 s later', { skip }, async () =>
   assert.notEqual(status, 0)
 })
 
-test('--offline --localhost reaches only that port; --allow-only and --events-file work', { skip }, async () => {
+test('--offline --localhost reaches only that port; --allow-only and --events-id work', { skip }, async () => {
   const s = await listen(0)
   const port = s.address().port
   assert.match(hz(['--offline', '--localhost', String(port), 'node', '-e', connectJs({ port, host: '127.0.0.1' })]).stdout, /CONNECTED/)
@@ -310,9 +310,9 @@ test('--offline --localhost reaches only that port; --allow-only and --events-fi
   const code = (...a) => hz([...a.slice(0, -1), 'curl', '-sS', '-m', '15', '-o', '/dev/null', '-w', '%{http_code}', a.at(-1)]).stdout
   assert.notEqual(code('--allow-only', 'example.com', 'https://registry.npmjs.org/is-number'), '200')
   assert.equal(code('--allow-only', 'example.com', 'https://example.com'), '200')
-  fs.mkdirSync(path.join(home, '.cache'), { recursive: true })
-  const file = path.join(home, '.cache/events.jsonl')
-  hz(['--events-file', file, 'curl', '-sS', '-m', '10', '-o', '/dev/null', 'https://example.com'])
+  const file = path.join(home, '.local/share/hazbox/events/w1.jsonl')
+  fs.rmSync(file, { force: true })
+  hz(['--events-id', 'w1', 'curl', '-sS', '-m', '10', '-o', '/dev/null', 'https://example.com'])
   const ev = fs.readFileSync(file, 'utf8').trim().split('\n').map(l => JSON.parse(l))
   assert.equal(ev[0].event, 'start')
   assert.ok(ev.some(e => e.event === 'blocked' && e.host === 'example.com'), JSON.stringify(ev))
@@ -324,4 +324,13 @@ test('a credential folder typed in other letter case is still refused', { skip }
   const r = hz(['--here', 'true'], path.join(home, '.SSH'))
   assert.equal(r.status, 2, r.stderr)
   assert.match(r.stderr, /holds credentials/)
+})
+
+test('a hard link from the project to a file outside it can\'t be made or written through', { skip }, () => {
+  const outside = path.join(home, '.zshrc-hazbox-test')
+  fs.writeFileSync(outside, 'keep\n')
+  try {
+    hz(['sh', '-c', `ln "${outside}" linked 2>/dev/null; echo changed >> linked 2>/dev/null; true`])
+    assert.equal(fs.readFileSync(outside, 'utf8'), 'keep\n')
+  } finally { fs.rmSync(outside, { force: true }); fs.rmSync(path.join(proj, 'linked'), { force: true }) }
 })

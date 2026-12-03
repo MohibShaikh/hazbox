@@ -13,7 +13,7 @@ import crypto from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
 import { seccompFilter } from './seccomp.mjs'
 import { allowList, startProxy, proxyEnv, blockReporter } from './proxy.mjs'
-import { openEvents } from './events.mjs'
+import { openEvents, eventWriter } from './events.mjs'
 
 // Agents' own instructions and skills, mounted read-only when the command
 // is that agent, so it behaves as it does outside. Never their logins,
@@ -84,11 +84,25 @@ export function ownDir(p) {
 // else the nearest one with a project file. Without either, the caller must
 // say --here. This deliberately doesn't ask git: its answer follows
 // core.worktree, which code in an earlier run could have written.
-const isGitDir = d => path.basename(d) === '.git' || (exists(path.join(d, 'HEAD')) && (exists(path.join(d, 'objects')) || exists(path.join(d, 'commondir'))))
-
-// macOS file names ignore letter case, so ~/.SSH is ~/.ssh: compare that way.
+// macOS file names ignore letter case: .GIT is .git there.
 const fold = p => MAC ? p.toLowerCase() : p
-const inside = (a, b) => within(fold(a), fold(b))
+const isGitDir = d => fold(path.basename(d)) === '.git' || (exists(path.join(d, 'HEAD')) && (exists(path.join(d, 'objects')) || exists(path.join(d, 'commondir'))))
+
+// Folders compared by what they are on disk (device and inode), not by how
+// their path is spelled: letter case on macOS, Unicode forms, or a symlink
+// to the same folder all give the same identity.
+const ident = p => { try { const st = fs.statSync(p, { bigint: true }); return `${st.dev}:${st.ino}` } catch { return '' } }
+function identChain(p) {
+  const ids = new Set()
+  for (let d = p; ; d = path.dirname(d)) { const i = ident(d); if (i) ids.add(i); if (d === path.dirname(d)) break }
+  return ids
+}
+// Whether `inner`, wherever it really is, is `outer` or inside it.
+function holds(outer, inner) {
+  const o = ident(outer), r = real(inner)
+  return !!o && !!r && identChain(r).has(o)
+}
+const same = (a, b) => { const i = ident(a); return !!i && i === ident(b) }
 
 export function findProject(cwd, HOME, here = false) {
   cwd = fs.realpathSync.native(cwd)
@@ -113,20 +127,26 @@ export function findProject(cwd, HOME, here = false) {
   if (!project) {
     throw new HazboxError(`${cwd} doesn't look like a project (no git repo or project file such as package.json). Run from a project, or pass --here to use this folder.`)
   }
-  if (['/tmp', '/var/tmp', '/dev/shm', '/private/tmp', '/private/var/tmp', '/users/shared'].includes(fold(project))) throw new HazboxError(`refusing to expose ${project}: it's shared by every program on this machine. Make a folder inside it.`)
+  // A short list of folders that are never a project, against accidents.
+  // Running hazbox in a folder is what picks it; anything a folder holds,
+  // including files linked into it from elsewhere, the box gets.
+  const tmp = real(os.tmpdir())
+  const shared = ['/tmp', '/var/tmp', '/dev/shm', '/private/tmp', '/private/var/tmp', '/Users/Shared', tmp, ...(MAC && tmp ? [path.dirname(tmp)] : [])]
+  if (shared.some(d => same(d, project))) throw new HazboxError(`refusing to expose ${project}: it's shared by every program on this machine. Make a folder inside it.`)
+  // macOS per-user temp roots: /private/var/folders/xx/<id>/{T,C,0}.
+  if (MAC && within(project, '/private/var/folders') && path.relative('/private/var/folders', project).split(path.sep).length <= 3) throw new HazboxError(`refusing to expose ${project}: it's a temp folder other programs of yours use. Make a folder inside it.`)
   // Where drives get mounted: a drive plugged in later would land inside.
-  if (['/mnt', '/media', '/volumes', path.join('/media', os.userInfo().username)].map(fold).includes(fold(project))) throw new HazboxError(`refusing to expose ${project}: drives get mounted there. Use a folder on the drive instead.`)
-  if (project === '/' || inside(home, project)) throw new HazboxError(`refusing to expose ${project}: it contains your home directory`)
-  // Also where each one really is: ~/.ssh may be a link into a dotfiles repo.
-  // Toolchains too, which run outside the box and are read-only inside it.
+  if (['/mnt', '/media', '/Volumes', path.join('/media', os.userInfo().username)].some(d => same(d, project))) throw new HazboxError(`refusing to expose ${project}: drives get mounted there. Use a folder on the drive instead.`)
+  if (same(project, '/') || holds(project, home)) throw new HazboxError(`refusing to expose ${project}: it contains your home directory`)
+  // Credential and toolchain folders, wherever they really are (~/.ssh may
+  // be a link into a dotfiles repo), either way round.
   for (const [list, what] of [[HOME_DENY, 'holds credentials or app data'], [TOOL_DIRS, 'holds programs you run outside the box']]) {
     for (const d of list) {
-      for (const p of new Set([path.join(home, d), real(path.join(home, d))].filter(Boolean))) {
-        if (inside(project, p) || inside(p, project)) throw new HazboxError(`refusing to expose ${project}: ~/${d}${p === path.join(home, d) ? '' : ` (${p})`} ${what}`)
-      }
+      const p = path.join(home, d)
+      if (holds(project, p) || holds(p, project)) throw new HazboxError(`refusing to expose ${project}: ~/${d} ${what}`)
     }
   }
-  for (const d of SYSTEM_DENY) if (inside(project, d) && !TEMP_OK.some(t => fold(project) !== fold(t) && inside(project, t))) throw new HazboxError(`refusing to expose system directory ${project}`)
+  for (const d of SYSTEM_DENY) if (holds(d, project) && !TEMP_OK.some(t => !same(t, project) && holds(t, project))) throw new HazboxError(`refusing to expose system directory ${project}`)
   return project
 }
 
@@ -511,7 +531,7 @@ function hostBlocks(ip) {
 
 export async function run(cmd, opts = {}) {
   preflight(opts)
-  if (opts.eventsFile && !opts.emit) opts.emit = openEventsFile(opts.eventsFile)
+  opts.emit ??= openEventsFor(opts)
   if (MAC) return (await import('./mac.mjs')).runMac(cmd, opts)
   if (process.platform !== 'linux') throw new HazboxError(`hazbox run supports Linux and macOS; this is ${process.platform}. Nothing was run.`)
   const bwrap = findBwrap()
@@ -531,6 +551,7 @@ export async function run(cmd, opts = {}) {
       console.error(`hazbox: pasta can't start here (${info.pastaError}), so the box can reach your localhost. \`hazbox check\` shows the fix.`)
   }
   const projectDir = findProject(opts.cwd ?? process.cwd(), os.homedir(), opts.here)
+  noteProject(projectDir, opts)
   const reg = register(projectDir, opts.gitWrite)
   let claim
   try { claim = overlay ? claimLayers(stateDir(projectDir)) : null } catch (e) { reg.release(); throw e }
@@ -831,64 +852,45 @@ export function checkOptions(opts) {
   for (const [a, an, b, bn] of pairs) if (opts[a] && opts[b]) throw new HazboxError(`${an} and ${bn} contradict each other; pick one. Nothing was run.`)
 }
 
+// Running hazbox in a folder picks the project it's in; say which, when
+// that isn't the folder itself.
+export function noteProject(project, opts) {
+  if (!same(project, opts.cwd ?? process.cwd())) console.error(`hazbox: boxing ${project}, the project this folder is in. --here boxes only this folder.`)
+}
+
 // What can refuse a run before anything is set up, so `x` can ask first too.
 export function preflight(opts) {
   // Not a security control (nesting fails anyway); a clear message.
   if (process.env.HAZBOX === '1' || exists('/run/hazbox-box')) throw new HazboxError("this is already inside a hazbox box, and a box can't start another. Run the command directly. Nothing was run.")
   checkOptions(opts)
   const needs = opts.allowOnly ? '--allow-only' : opts.offline && opts.localhost?.length ? '--offline with --localhost' : ''
-  if (needs && !MAC && process.platform === 'linux' && findBwrap() && !netLimitEnforced()) throw new HazboxError(`${needs} needs pasta (the passt package), which ${findBin('pasta') ? "can't start here; `hazbox check` shows the fix" : 'is not installed'}. Nothing was run.`)
+  const bwrap = !MAC && process.platform === 'linux' && needs ? findBwrap() : null
+  // bwrapInfo throws bwrap's own error (and its fix) if bwrap can't start.
+  if (bwrap && !bwrapInfo(bwrap).pasta) throw new HazboxError(`${needs} needs pasta (the passt package), which ${findBin('pasta') ? "can't start here; `hazbox check` shows the fix" : 'is not installed'}. Nothing was run.`)
 }
 
-// The events file is the orchestrator's record of what a box did, so no box
-// may write it, now or in a later run: not in any folder hazbox would box
-// (whichever project, with --here or not), not in hazbox's state (box homes
-// live there), not in a git dir (--git-write). Checked on the path as given
-// and with symlinks resolved. Folders that are safe: ~/.cache, ~/.config,
-// $XDG_RUNTIME_DIR, or /tmp itself.
-class EventsFileError extends HazboxError {}
-export { EventsFileError }
-export function openEventsFile(file) {
-  const refuse = why => { throw new EventsFileError(`can't use --events-file ${file}: ${why}. Put it in a folder no box can be given, such as ~/.cache/hazbox-events (create it first). Nothing was run.`) }
-  if (file.split(/[\\/]/).includes('..')) refuse('it has a .. in it')
-  const home = real(os.homedir())
-  if (!home) refuse(`your home (${os.homedir()}) doesn't exist`)
-  // Follow the path one name at a time. Every folder holding a symlink on the
-  // way decides where the path leads, so it must be as safe as the end.
-  const linkDirs = []
-  const resolve = (p, hops = 0) => {
-    if (hops > 40) refuse('it goes through too many symlinks')
-    let cur = '/'
-    for (const name of path.resolve(p).split(path.sep).filter(Boolean)) {
-      const next = path.join(cur, name)
-      let st
-      try { st = fs.lstatSync(next) } catch (e) { refuse(e.code === 'ENOENT' ? `${next} doesn't exist` : `can't look at ${next} (${e.code})`) }
-      if (st.isSymbolicLink()) { linkDirs.push(cur); cur = resolve(path.resolve(cur, fs.readlinkSync(next)), hops + 1) }
-      else cur = next
-    }
-    return cur
+// Where events go, never a path a box could reach or re-point: an fd the
+// orchestrator opened (a pipe, say), or a file in hazbox's own state, which
+// no box can see.
+export function openEventsFor(opts) {
+  if (opts.eventsFd != null) {
+    const n = opts.eventsFd
+    let st
+    try { st = fs.fstatSync(n) } catch { throw new HazboxError(`--events-fd ${n} isn't open. Nothing was run.`) }
+    // A file, pipe, socket or device, not one of Node's own event-loop
+    // handles (anonymous inodes on Linux). Either way the box never gets it:
+    // Node opens every fd it inherits close-on-exec.
+    let anon = false
+    try { anon = fs.readlinkSync(`/proc/self/fd/${n}`).startsWith('anon_inode:') } catch {}
+    if (anon || !(st.isFile() || st.isFIFO() || st.isSocket() || st.isCharacterDevice())) throw new HazboxError(`--events-fd ${n} isn't a file or pipe you opened for hazbox. Nothing was run.`)
+    return eventWriter(n)
   }
-  const dir = resolve(path.dirname(path.resolve(file)))
-  const data = [dataDir(), path.join(home, '.local/share/hazbox'), real(dataDir())].filter(Boolean)
-  for (const start of new Set([dir, ...linkDirs])) {
-    for (let d = start; ; d = path.dirname(d)) {
-      if (data.some(w => inside(d, w))) refuse(`it is in hazbox's state, where boxes keep their homes`)
-      if (isGitDir(d)) refuse(`it is in the git dir ${d}, which --git-write lets a box write`)
-      let boxable = true
-      try { findProject(d, home, true) } catch (e) {
-        // Only hazbox saying no means no box can get this folder.
-        if (!(e instanceof HazboxError)) refuse(`couldn't check ${d} (${e.code ?? e.message})`)
-        boxable = false
-      }
-      if (boxable) refuse(`a box can be given ${d} as its project and write there`)
-      if (d === path.dirname(d)) break
-    }
-  }
-  // Open the resolved path, so no symlink can be swapped in between.
-  try { return openEvents(path.join(dir, path.basename(file))) } catch (e) {
-    refuse(e.code === 'ELOOP' ? 'it is a symlink' : e.code === 'ENXIO' ? 'it is a pipe' : e.message)
-  }
+  if (!opts.eventsId) return undefined
+  const file = eventsPath(opts.eventsId)
+  ownDir(path.dirname(file))
+  try { return openEvents(file) } catch (e) { throw new HazboxError(`can't use --events-id ${opts.eventsId} (${file}): ${e.code === 'ELOOP' ? 'it is a symlink' : e.message}. Nothing was run.`) }
 }
+export const eventsPath = id => path.join(dataDir(), 'events', `${id}.jsonl`)
 
 // Whether the box's network is limited to the allowed sites here (macOS
 // always; Linux when pasta works).

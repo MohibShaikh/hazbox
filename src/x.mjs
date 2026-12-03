@@ -29,7 +29,8 @@ export async function card(spec) {
   // The download count doesn't depend on the registry document; fetch both
   // at once, and drop it if the registry lookup fails.
   const stop = new AbortController()
-  const timer = setTimeout(() => stop.abort(), 10000)
+  // Long enough to outlast a slow registry document, since both start together.
+  const timer = setTimeout(() => stop.abort(), 30000)
   timer.unref()
   const downloads = fetch(`https://api.npmjs.org/downloads/point/last-week/${name}`, { signal: stop.signal })
     .then(r => r.json()).catch(() => ({})).finally(() => clearTimeout(timer))

@@ -21,7 +21,7 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { allowList, startProxy, proxyEnv, blockReporter } from './proxy.mjs'
 import {
-  HazboxError, ENV_ALLOW, TOOL_DIRS, gitIdentity, findProject, dataDir, stateDir, ownDir, gitDirs, findGit, within, readTrim,
+  HazboxError, ENV_ALLOW, TOOL_DIRS, gitIdentity, findProject, noteProject, dataDir, stateDir, ownDir, gitDirs, findGit, within, readTrim,
 } from './run.mjs'
 
 const SANDBOX_EXEC = '/usr/bin/sandbox-exec'
@@ -110,11 +110,12 @@ export function macProfile({ home, project, fakeHome, fakeTmp, readOnly = [], gi
 export async function runMac(cmd, opts = {}) {
   if (!fs.existsSync(SANDBOX_EXEC)) throw new HazboxError(`${SANDBOX_EXEC} is missing, so hazbox can't sandbox anything here. Nothing was run.`)
   const env = process.env
-  const HOME = fs.realpathSync(os.homedir())
+  const HOME = fs.realpathSync.native(os.homedir())
   const project = findProject(opts.cwd ?? process.cwd(), HOME, opts.here)
-  const data = fs.realpathSync(ownDir(dataDir()))
+  noteProject(project, opts)
+  const data = fs.realpathSync.native(ownDir(dataDir()))
   if (within(data, project) || within(project, data)) throw new HazboxError(`refusing to run: hazbox keeps its state in ${data}, which overlaps the project ${project}`)
-  const state = fs.realpathSync(ownDir(stateDir(project)))
+  const state = fs.realpathSync.native(ownDir(stateDir(project)))
   const fakeHome = ownDir(path.join(state, 'home'))
   const fakeTmp = ownDir(path.join(state, 'tmp'))
   if (readTrim(path.join(state, 'project')) !== project) fs.writeFileSync(path.join(state, 'project'), project)
@@ -124,17 +125,17 @@ export async function runMac(cmd, opts = {}) {
   const bins = [path.dirname(process.execPath)]
   // In $HOME, and in your home from the user database if $HOME points elsewhere.
   const homes = [...new Set([HOME, os.userInfo().homedir].filter(Boolean))]
-  const toolDirs = homes.flatMap(h => [...TOOL_DIRS, ...MAC_TOOL_DIRS].map(d => path.join(h, d))).filter(p => fs.existsSync(p)).map(p => fs.realpathSync(p))
+  const toolDirs = homes.flatMap(h => [...TOOL_DIRS, ...MAC_TOOL_DIRS].map(d => path.join(h, d))).filter(p => fs.existsSync(p)).map(p => fs.realpathSync.native(p))
   readOnly.push(...toolDirs)
   // The node running hazbox: inside a toolchain dir it's covered above; a
   // loose binary elsewhere in a hidden folder gets the binary alone, never
   // the folder around it (for ~/bin/node that would be your home).
-  const execReal = fs.realpathSync(process.execPath)
+  const execReal = fs.realpathSync.native(process.execPath)
   if (!toolDirs.some(d => within(execReal, d)) && [HOME, '/Users', '/private'].some(d => within(execReal, d))) readOnly.push(execReal)
   for (const p of (env.PATH || '').split(':')) {
     if (!p || !path.isAbsolute(p) || bins.includes(p)) continue
     let rp = p
-    try { rp = fs.realpathSync(p) } catch {}
+    try { rp = fs.realpathSync.native(p) } catch {}
     const tool = toolDirs.some(d => within(rp, d)) || rp === path.dirname(execReal)
     if (!tool && (within(rp, HOME) || within(rp, '/Users') || within(rp, '/private/tmp') || within(rp, '/private/var'))) continue
     bins.push(p)
@@ -143,7 +144,7 @@ export async function runMac(cmd, opts = {}) {
 
   let git = gitDirs(project)
   if (git) {
-    git = { dotgit: git.dotgit, dirs: git.dirs.map(d => fs.realpathSync(d)) }
+    git = { dotgit: git.dotgit, dirs: git.dirs.map(d => fs.realpathSync.native(d)) }
     readOnly.push(...git.dirs.filter(g => !within(g, project)))
   }
   // git refuses to write a read-only .git with a bare "Operation not
@@ -194,7 +195,7 @@ exit $s
   // The terminal's signals (Ctrl-C, window size) reach hazbox, which passes
   // them on; and when the command ends or hazbox goes, the whole box goes.
   return new Promise(resolve => {
-    const cwd = fs.realpathSync(opts.cwd ?? process.cwd())
+    const cwd = fs.realpathSync.native(opts.cwd ?? process.cwd())
     opts.emit?.({ event: 'start', project, network: boxEnv.HAZBOX_NET, ...(opts.localhost?.length ? { localhost: opts.localhost } : {}), pid: process.pid })
     const child = spawn(SANDBOX_EXEC, ['-f', profileFile, ...cmd], { stdio, env: boxEnv, cwd, detached: true })
     // A watchdog outside the box holds a pipe from hazbox; when hazbox
