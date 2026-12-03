@@ -22,6 +22,8 @@ hazbox claude                        # log in once inside: your real login stays
 
 `hazbox check` prints names only, never contents. On my laptop it found 29 things. Inside the box it finds none.
 
+To have your coding agent use hazbox on its own, give it [`skills/hazbox/SKILL.md`](skills/hazbox/SKILL.md): copy the folder into `~/.claude/skills/` for Claude Code or `~/.codex/skills/` for Codex. It tells the agent which commands to box, what to do when a site is blocked, and what never to work around.
+
 ## What the box blocks
 
 - **Your home.** SSH keys, npm, GitHub and cloud tokens, Claude and Codex logins, browser profiles. The box gets an empty home of its own for each project.

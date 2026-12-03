@@ -49,6 +49,11 @@ function ensureSubmodule() {
 function stateOf(dir, h = home) {
   return path.join(h, '.local/share/hazbox/projects', crypto.createHash('sha256').update(fs.realpathSync(dir)).digest('hex').slice(0, 16))
 }
+// A port the kernel says is free now, on IPv4 and IPv6 (random ports in
+// 40000-60000 collide with outgoing connections' ports).
+function freePort() {
+  return new Promise(r => { const s = net.createServer().listen(0, () => { const { port } = s.address(); s.close(() => r(port)) }) })
+}
 function listen(p) {
   return new Promise(r => { const s = net.createServer(c => c.end()).listen(p, () => { servers.push(s); r() }) })
 }
@@ -241,7 +246,7 @@ test('only real projects are boxed: home, credential dirs and system dirs are re
 
 test('dev servers inside are reachable from the host', { timeout: 180e3, skip }, async () => {
   const { spawn } = await import('node:child_process')
-  const port = 40000 + Math.floor(Math.random() * 20000)
+  const port = await freePort()
   const child = spawn(process.execPath, [BIN, 'node', '-e',
     `require('http').createServer((q,s)=>s.end('hello from the box')).listen(${port},'127.0.0.1')`], { cwd: proj, env, stdio: 'ignore' })
   try {
@@ -337,7 +342,7 @@ test('host sockets are unreachable inside, with and without --offline', { timeou
 })
 
 test('--offline also cuts localhost and abstract sockets', { timeout: 180e3, skip }, async () => {
-  const port = 40000 + Math.floor(Math.random() * 20000)
+  const port = await freePort()
   await listen(port)
   const abs = `\0hazbox-test-${process.pid}`
   await listen(abs)
@@ -358,7 +363,7 @@ test('pasta, --open-net: the internet works, your localhost and this machine\'s 
   hz(['true'])
   const info = JSON.parse(fs.readFileSync(path.join(home, '.local/share/hazbox/bwrap.json'), 'utf8'))
   assert.ok(pastaOn(), `pasta is installed, so hazbox must use it. It said: ${info.pastaError} (features ${JSON.stringify(info.pastaFeat)})`)
-  const port = 40000 + Math.floor(Math.random() * 20000)
+  const port = await freePort()
   await new Promise(r => { const s = net.createServer(c => c.end()).listen(port, '0.0.0.0', () => { servers.push(s); r() }) })
   const addrs = Object.values(os.networkInterfaces()).flat().filter(i => i.family === 'IPv4' && !i.internal).map(i => i.address)
   const targets = ['127.0.0.1', ...addrs]
@@ -842,7 +847,7 @@ test('registry text can\'t move the cursor in hazbox x', { timeout: 30e3 }, asyn
 })
 
 test('check finds every service listening on localhost, not just common ports', { timeout: 180e3, skip }, async () => {
-  const port = 40000 + Math.floor(Math.random() * 20000)
+  const port = await freePort()
   await new Promise(r => { const s = net.createServer(c => c.end()).listen(port, '127.0.0.1', () => { servers.push(s); r() }) })
   const { execFile } = await import('node:child_process')
   const out = await new Promise(res => execFile(process.execPath, [path.join(proj, '.probe/run-check.mjs')], { cwd: proj, env }, (e, o) => res(o)))
@@ -1176,4 +1181,16 @@ test('--events-id refuses when hazbox state sits behind a symlink', { timeout: 6
     assert.match(r.stderr, /symlink/)
     assert.deepEqual(fs.readdirSync(target), [])
   } finally { fs.rmSync(h2, { recursive: true, force: true }); fs.rmSync(target, { recursive: true, force: true }) }
+})
+
+test('check inside: a project directly in /tmp has the box\'s own /tmp around it, not other projects', { timeout: 180e3, skip }, () => {
+  const p = fs.mkdtempSync(path.join(os.tmpdir(), 'hazbox-tmp-proj-'))
+  const neighbour = fs.mkdtempSync(path.join(os.tmpdir(), 'hazbox-tmp-neighbour-'))
+  try {
+    spawnSync('git', ['init', '-q', p])
+    fs.cpSync(path.join(proj, '.probe'), path.join(p, '.probe'), { recursive: true })
+    const r = hz(['node', path.join(p, '.probe/run-check.mjs')], p)
+    const reach = JSON.parse(r.stdout).items.find(i => i.name.startsWith('other projects next to this one'))
+    assert.equal(reach.exposed, false, `${reach.detail} ${r.stderr}`)
+  } finally { fs.rmSync(p, { recursive: true, force: true }); fs.rmSync(neighbour, { recursive: true, force: true }) }
 })

@@ -250,8 +250,10 @@ export async function check() {
   const root = projectRoot()
   let siblings = 0, where = path.dirname(root)
   // Inside hazbox, a project that sits directly in $HOME has the per-project
-  // throwaway home as its parent; that isn't another project.
-  const parentIsBoxHome = process.env.HAZBOX === '1' && path.dirname(root) === HOME
+  // throwaway home as its parent; that isn't another project. On Linux the
+  // same goes for /tmp and /var/tmp, which are the box's own there.
+  const boxParents = [HOME, ...(LINUX ? ['/tmp', '/var/tmp'] : [])]
+  const parentIsBoxHome = process.env.HAZBOX === '1' && boxParents.includes(path.dirname(root))
   // Run from your home itself (or above it), everything in it is in reach.
   if (root === HOME || HOME.startsWith(root + path.sep) || root === '/') where = HOME
   try { if (!parentIsBoxHome) siblings = fs.readdirSync(where).filter(n => where === HOME && root === HOME ? true : n !== path.basename(root)).length } catch {}

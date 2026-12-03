@@ -99,7 +99,7 @@ Things to know:
 - **A box doesn't start while a box for a folder containing its project is running**, or, with `--git-write`, while a box that can write its git dir is running. Code in the first box could otherwise swap the second box's folders for links while it starts. So don't nest worktrees inside the main checkout, and don't run `--git-write` in the main checkout next to worktree workers.
 - **Worktrees share their branches.** With `--git-write`, a worker can move any branch of the repo, not just its own, as git allows any worktree to.
 - **Each blocked site is printed once on stderr**, as a line starting with `hazbox: blocked a connection to`.
-- **Install it rather than call it through npx.** On my laptop `npx -y hazbox@1.1.0 --version` took 918 ms against 90 ms for the installed command (medians of 7 runs, 2026-12-02), and that difference comes with every call.
+- **Install it rather than call it through npx.** On my laptop `npx -y hazbox@1.1.0 --version` took 918 ms against 90 ms for the installed command (medians of 7 runs, 2026-12-02), and that difference comes with every call. Through npx, `--events-fd` can't work either: npm hands the program only stdin, stdout and stderr, so fd 3 never reaches hazbox, which refuses it. Use `--events-id` there.
 - **A box can't start another box.** hazbox says so and exits with 2. On Linux it knows from a mount the box can't remove. On macOS it goes by the `HAZBOX` variable, which code in the box can unset.
 
 For an orchestrator:
