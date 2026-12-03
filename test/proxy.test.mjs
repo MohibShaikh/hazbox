@@ -90,9 +90,9 @@ test('blockReporter logs each site once, and past 50 says so once', async () => 
   assert.equal(ev.filter(e => e.more).length, 1)
 })
 
-test('CLI: --allow-only with --open-net or --offline is refused', () => {
-  for (const f of ['--open-net', '--offline']) {
-    const r = spawnSync(process.execPath, [BIN, '--allow-only', 'a.com', f, 'true'], { encoding: 'utf8' })
+test('CLI: contradicting network flags are refused, for x too, before any fetch', () => {
+  for (const f of [['--allow-only', 'a.com', '--open-net'], ['--allow-only', 'a.com', '--offline'], ['--offline', '--open-net'], ['--allow-only', 'a.com', 'x', '--offline']]) {
+    const r = spawnSync(process.execPath, [BIN, ...f, f.includes('x') ? 'no-such-package-hazbox-test' : 'true'], { encoding: 'utf8', env: { ...process.env, HTTPS_PROXY: 'http://127.0.0.1:9' } })
     assert.equal(r.status, 2, r.stderr)
     assert.match(r.stderr, /contradict each other/)
   }

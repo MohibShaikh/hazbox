@@ -170,7 +170,6 @@ exit $s
 
   // HAZBOX_NET tells `hazbox check` inside which network the box has.
   const boxEnv = { HOME: fakeHome, TMPDIR: fakeTmp + '/', PATH: bins.join(':'), HAZBOX: '1', HAZBOX_NET: opts.offline ? (opts.localhost?.length ? 'localhost' : 'none') : proxy ? 'allowed' : 'open' }
-  opts.emit?.({ event: 'start', project, network: boxEnv.HAZBOX_NET, ...(opts.localhost?.length ? { localhost: opts.localhost } : {}), pid: process.pid })
   for (const k of [...ENV_ALLOW, ...(opts.extraEnv ?? [])]) if (env[k] != null) boxEnv[k] = env[k]
   if (proxy) Object.assign(boxEnv, proxyEnv(proxy.port, bins, boxEnv.NODE_OPTIONS))
   if (!(opts.extraEnv ?? []).includes('NPM_CONFIG_UPDATE_NOTIFIER')) boxEnv.NPM_CONFIG_UPDATE_NOTIFIER = 'false'
@@ -195,7 +194,9 @@ exit $s
   // The terminal's signals (Ctrl-C, window size) reach hazbox, which passes
   // them on; and when the command ends or hazbox goes, the whole box goes.
   return new Promise(resolve => {
-    const child = spawn(SANDBOX_EXEC, ['-f', profileFile, ...cmd], { stdio, env: boxEnv, cwd: fs.realpathSync(opts.cwd ?? process.cwd()), detached: true })
+    const cwd = fs.realpathSync(opts.cwd ?? process.cwd())
+    opts.emit?.({ event: 'start', project, network: boxEnv.HAZBOX_NET, ...(opts.localhost?.length ? { localhost: opts.localhost } : {}), pid: process.pid })
+    const child = spawn(SANDBOX_EXEC, ['-f', profileFile, ...cmd], { stdio, env: boxEnv, cwd, detached: true })
     // A watchdog outside the box holds a pipe from hazbox; when hazbox
     // exits for any reason, SIGKILL included, the pipe closes and it kills
     // the box. The box can't signal it (signals outside the box are denied).

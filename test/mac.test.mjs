@@ -310,7 +310,8 @@ test('--offline --localhost reaches only that port; --allow-only and --events-fi
   const code = (...a) => hz([...a.slice(0, -1), 'curl', '-sS', '-m', '15', '-o', '/dev/null', '-w', '%{http_code}', a.at(-1)]).stdout
   assert.notEqual(code('--allow-only', 'example.com', 'https://registry.npmjs.org/is-number'), '200')
   assert.equal(code('--allow-only', 'example.com', 'https://example.com'), '200')
-  const file = path.join(tmp, 'events.jsonl')
+  fs.mkdirSync(path.join(home, '.cache'), { recursive: true })
+  const file = path.join(home, '.cache/events.jsonl')
   hz(['--events-file', file, 'curl', '-sS', '-m', '10', '-o', '/dev/null', 'https://example.com'])
   const ev = fs.readFileSync(file, 'utf8').trim().split('\n').map(l => JSON.parse(l))
   assert.equal(ev[0].event, 'start')

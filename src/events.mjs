@@ -11,8 +11,12 @@ import fs from 'node:fs'
 
 export function openEvents(file) {
   if (!file) return () => {}
-  // Not through a symlink, and only a plain file.
-  const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW, 0o600)
-  if (!fs.fstatSync(fd).isFile()) { fs.closeSync(fd); throw new Error(`${file} is not a plain file`) }
+  // Not through a symlink; a pipe fails at once instead of waiting for a
+  // reader. Only a plain file of yours with no other names (hard links).
+  const { O_WRONLY, O_APPEND, O_CREAT, O_NOFOLLOW, O_NONBLOCK } = fs.constants
+  const fd = fs.openSync(file, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o600)
+  const st = fs.fstatSync(fd)
+  const why = !st.isFile() ? 'it is not a plain file' : st.uid !== process.getuid() ? 'another user owns it' : st.nlink > 1 ? 'it has other names (hard links)' : ''
+  if (why) { fs.closeSync(fd); throw new Error(why) }
   return ev => { try { fs.writeSync(fd, JSON.stringify({ time: new Date().toISOString(), ...ev }) + '\n') } catch {} }
 }

@@ -2,7 +2,7 @@
 // then runs that exact version inside the box.
 import readline from 'node:readline/promises'
 import os from 'node:os'
-import { run as runBox, findProject, HazboxError, netLimitEnforced } from './run.mjs'
+import { run as runBox, findProject, HazboxError, netLimitEnforced, checkOptions } from './run.mjs'
 
 const DAY = 86400e3
 
@@ -101,7 +101,8 @@ export async function main(argv, run = {}) {
   }
   const spec = argv.shift()
   if (!spec) throw new HazboxError('usage: hazbox x [-y] [--json] [--offline] [--here] <package>[@version] [args...]')
-  // Check the folder before fetching anything, so a refusal comes first.
+  // Check the flags and the folder before fetching anything, so a refusal comes first.
+  checkOptions({ ...run, offline: f.offline })
   if (!f.json && ['linux', 'darwin'].includes(process.platform)) findProject(process.cwd(), os.homedir(), f.here)
   const c = clean(await card(spec))
   if (f.json) { console.log(JSON.stringify(c, null, 2)); return 0 }
@@ -113,7 +114,7 @@ export async function main(argv, run = {}) {
   published  ${c.published ?? '?'}${c.ageDays !== null ? ` (${c.ageDays}d ago)` : ''} by ${c.publisher ?? '?'}
   usage      ${c.weeklyDownloads?.toLocaleString('en-US') ?? '?'} downloads/week · ${size(c.unpackedSize)} · ${c.dependencies} deps
   source     ${src} · ${c.repository ?? 'no repo listed'}
-  it gets    ${boxed ? `this project only · no secrets · network: ${f.offline ? 'none' : run.openNet ? 'all' : netLimitEnforced() ? 'allowed sites only' : 'all (allowlist not enforced: pasta is missing or broken)'}` : `NOT SANDBOXED (hazbox runs commands on Linux and macOS only)`}
+  it gets    ${boxed ? `this project only · no secrets · network: ${f.offline ? (run.localhost?.length ? `none but localhost:${run.localhost.join(',')}` : 'none') : run.openNet ? 'all' : netLimitEnforced() ? 'allowed sites only' : 'all (allowlist not enforced: pasta is missing or broken)'}` : `NOT SANDBOXED (hazbox runs commands on Linux and macOS only)`}
 ${c.warnings.length ? c.warnings.map(x => `  ⚠ ${x}`).join('\n') : '  no warnings'}
 
 `)

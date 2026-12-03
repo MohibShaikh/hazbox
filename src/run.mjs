@@ -83,6 +83,8 @@ export function ownDir(p) {
 // else the nearest one with a project file. Without either, the caller must
 // say --here. This deliberately doesn't ask git: its answer follows
 // core.worktree, which code in an earlier run could have written.
+const isGitDir = d => path.basename(d) === '.git' || (exists(path.join(d, 'HEAD')) && (exists(path.join(d, 'objects')) || exists(path.join(d, 'commondir'))))
+
 export function findProject(cwd, HOME, here = false) {
   cwd = fs.realpathSync(cwd)
   const home = fs.realpathSync(HOME)
@@ -100,7 +102,7 @@ export function findProject(cwd, HOME, here = false) {
   // A git dir (or a folder in one) is never a project: the box would write
   // the hooks and config that git outside runs.
   for (let d = project; d && d !== '/'; d = path.dirname(d)) {
-    if (path.basename(d) === '.git' || (exists(path.join(d, 'HEAD')) && (exists(path.join(d, 'objects')) || exists(path.join(d, 'commondir')))))
+    if (isGitDir(d))
       throw new HazboxError(`refusing to expose ${project}: it is ${d === project ? '' : 'inside '}a git dir, whose hooks and config git runs outside the box. Run from the project folder instead.`)
   }
   if (!project) {
@@ -500,13 +502,8 @@ function hostBlocks(ip) {
 export async function run(cmd, opts = {}) {
   // Not a security control (nesting fails anyway); a clear message.
   if (process.env.HAZBOX === '1' || exists('/run/hazbox-box')) throw new HazboxError("this is already inside a hazbox box, and a box can't start another. Run the command directly. Nothing was run.")
-  if (opts.allowOnly && (opts.openNet || opts.offline)) throw new HazboxError(`--allow-only and ${opts.openNet ? '--open-net' : '--offline'} contradict each other; pick one. Nothing was run.`)
-  if (opts.eventsFile) checkEventsFile(opts)
-  if (opts.eventsFile) {
-    try { opts.emit = openEvents(opts.eventsFile) } catch (e) {
-      throw new EventsFileError(`can't use --events-file ${opts.eventsFile}: ${e.code === 'ELOOP' ? 'it is a symlink' : e.code ? e.message : 'it is not a plain file'}. Nothing was run.`)
-    }
-  }
+  checkOptions(opts)
+  if (opts.eventsFile && !opts.emit) opts.emit = openEventsFile(opts.eventsFile)
   if (MAC) return (await import('./mac.mjs')).runMac(cmd, opts)
   if (process.platform !== 'linux') throw new HazboxError(`hazbox run supports Linux and macOS; this is ${process.platform}. Nothing was run.`)
   const bwrap = findBwrap()
@@ -543,7 +540,6 @@ export async function run(cmd, opts = {}) {
   }
   // Which network the box has, for `hazbox check` inside.
   boxEnv.HAZBOX_NET = opts.offline ? (opts.localhost?.length ? 'localhost' : 'none') : !proxy ? 'open' : pasta ? 'allowed' : 'unenforced'
-  opts.emit?.({ event: 'start', project: projectDir, network: boxEnv.HAZBOX_NET, ...(opts.localhost?.length ? { localhost: opts.localhost } : {}), pid: process.pid })
 
   // fd 3: the seccomp filter, which bwrap reads before running cmd.
   // Every other fd this process inherited (from a terminal multiplexer, an
@@ -619,7 +615,7 @@ shift; exec "$@"`, 'sh', statBin, awk, ...pins, '--', ...cmd]
 ${ip} route flush table main || { echo "hazbox: couldn't take the box's network routes away, so nothing was run." >&2; exit 125; }
 ${info.pastaFeat.hostLo || opts.offline ? '' : `[ -z "$gw" ] || ${ip} route add \${gw%% *} dev \${gw##* } || exit 125`}` : ''
       // --offline: nothing forwarded in either direction but the --localhost ports.
-      argv = [...pastaArgs(info.pastaFeat, [...(opts.localhost ?? []), ...(proxy ? [proxy.port] : [])], opts.offline ? 'none' : 'auto'), '--', '/bin/sh', '-c', `f=$1; w=$2; shift 2
+      argv = [...pastaArgs(info.pastaFeat, [...new Set([...(opts.localhost ?? []), ...(proxy ? [proxy.port] : [])])], opts.offline ? 'none' : 'auto'), '--', '/bin/sh', '-c', `f=$1; w=$2; shift 2
 ${blocks.length ? `printf 'route add unreachable %s\\n' ${blocks.join(' ')} | ${ip} -batch - || { echo "hazbox: couldn't make this machine's other addresses unreachable, so nothing was run." >&2; exit 125; }` : ''}
 ${lock}
 (${findBin('cat')} "$w" >/dev/null; kill -KILL -1) 2>/dev/null &
@@ -627,6 +623,8 @@ ${lock}
     }
     // The same fd map for pasta: newer pasta closes inherited fds itself,
     // but older ones (Ubuntu 24.04's) pass them on.
+    // After every check that can refuse, so `start` means it started.
+    opts.emit?.({ event: 'start', project: projectDir, network: boxEnv.HAZBOX_NET, ...(opts.localhost?.length ? { localhost: opts.localhost } : {}), pid: process.pid })
     const child = spawn(file, argv, { stdio, env: boxEnv })
     const done = code => {
       opts.emit?.({ event: 'exit', code })
@@ -819,19 +817,41 @@ function probePasta(pastaBin, bwrap) {
 }
 
 const NO_PASST = 'Code in the box can reach services listening on your localhost (databases, dev tools, local AI proxies).\nInstall passt to close that: sudo apt install passt   (dnf/pacman: passt)'
-// The events file must be somewhere no box can write: not the project, not
-// hazbox's state (box homes live there), not a git dir --git-write opens.
+// Flags that can't both hold.
+export function checkOptions(opts) {
+  const pairs = [['allowOnly', '--allow-only', 'openNet', '--open-net'], ['allowOnly', '--allow-only', 'offline', '--offline'], ['offline', '--offline', 'openNet', '--open-net']]
+  for (const [a, an, b, bn] of pairs) if (opts[a] && opts[b]) throw new HazboxError(`${an} and ${bn} contradict each other; pick one. Nothing was run.`)
+}
+
+// The events file is the orchestrator's record of what a box did, so no box
+// may write it, now or in a later run: not in any folder hazbox would box
+// (whichever project, with --here or not), not in hazbox's state (box homes
+// live there), not in a git dir (--git-write). Checked on the path as given
+// and with symlinks resolved. Folders that are safe: ~/.cache, ~/.config,
+// $XDG_RUNTIME_DIR, or /tmp itself.
 class EventsFileError extends HazboxError {}
 export { EventsFileError }
-function checkEventsFile(opts) {
-  const p = findProject(opts.cwd ?? process.cwd(), os.homedir(), opts.here)
-  const dir = real(path.dirname(opts.eventsFile)) || path.dirname(opts.eventsFile)
-  const where = path.join(dir, path.basename(opts.eventsFile))
-  let gitDirsHere = []
-  try { gitDirsHere = gitDirs(p)?.dirs ?? [] } catch {}
-  const writable = [p, real(dataDir()) || dataDir(), ...gitDirsHere]
-  const hit = writable.find(w => within(where, w))
-  if (hit) throw new EventsFileError(`--events-file ${opts.eventsFile} is in ${hit}, where code in a box could write to it. Put it somewhere else. Nothing was run.`)
+export function openEventsFile(file) {
+  const refuse = why => { throw new EventsFileError(`can't use --events-file ${file}: ${why}. Put it in a folder no box can be given, such as ~/.cache/hazbox-events. Nothing was run.`) }
+  // The native call also gives macOS's stored letter case.
+  const realN = p => { try { return fs.realpathSync.native(p) } catch { return '' } }
+  const dir = path.dirname(file)
+  if (!realN(dir)) refuse(`${dir} doesn't exist`)
+  const home = os.homedir()
+  const data = [dataDir(), path.join(realN(home) || home, '.local/share/hazbox'), realN(dataDir())].filter(Boolean)
+  for (const start of new Set([dir, realN(dir)])) {
+    for (let d = start; ; d = path.dirname(d)) {
+      if (data.some(w => within(d, w))) refuse(`it is in hazbox's state, where boxes keep their homes`)
+      if (isGitDir(d)) refuse(`it is in the git dir ${d}, which --git-write lets a box write`)
+      let boxable = false
+      try { findProject(d, home, true); boxable = true } catch {}
+      if (boxable) refuse(`a box can be given ${d} as its project and write there`)
+      if (d === path.dirname(d)) break
+    }
+  }
+  try { return openEvents(file) } catch (e) {
+    refuse(e.code === 'ELOOP' ? 'it is a symlink' : e.code === 'ENXIO' ? 'it is a pipe' : e.message)
+  }
 }
 
 // Whether the box's network is limited to the allowed sites here (macOS

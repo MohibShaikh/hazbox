@@ -53,6 +53,13 @@ function listen(p) {
   return new Promise(r => { const s = net.createServer(c => c.end()).listen(p, () => { servers.push(s); r() }) })
 }
 function sh(cwd, ...args) { return spawnSync('git', args, { cwd, encoding: 'utf8' }) }
+// Where an events file may go: a folder no box can be given (~/.cache).
+function evPath(name) {
+  const p = path.join(home, '.cache/hazbox-events', name)
+  fs.mkdirSync(path.dirname(p), { recursive: true })
+  fs.rmSync(p, { force: true })
+  return p
+}
 // check.mjs has to be inside the box to probe it; ship a copy in the project.
 function checkInside(cwd = proj) {
   const r = hz(['node', path.join(proj, '.probe/run-check.mjs')], cwd)
@@ -986,8 +993,7 @@ test('--here uses exactly this folder, even inside a bigger project', { timeout:
 })
 
 test('--events-file logs start, blocked sites and exit as JSON lines, outside the project only', { timeout: 180e3, skip: skip || (process.env.HAZBOX_NO_NET ? 'no network' : !fs.existsSync('/usr/bin/curl') ? 'needs curl' : false) }, () => {
-  const file = path.join(tmp, 'events.jsonl')
-  fs.rmSync(file, { force: true })
+  const file = evPath('events.jsonl')
   hz(['--events-file', file, 'curl', '-sS', '-m', '10', '-o', '/dev/null', 'https://example.com'])
   const ev = fs.readFileSync(file, 'utf8').trim().split('\n').map(l => JSON.parse(l))
   assert.equal(ev[0].event, 'start')
@@ -1003,11 +1009,11 @@ test('--events-file logs start, blocked sites and exit as JSON lines, outside th
   // Inside the project, where the box could forge lines, it's refused.
   const inside = hz(['--events-file', path.join(proj, 'ev.jsonl'), 'true'])
   assert.equal(inside.status, 2)
-  assert.match(inside.stderr, /where code in a box could write to it/)
+  assert.match(inside.stderr, /can't use --events-file/)
   assert.equal(fs.existsSync(path.join(proj, 'ev.jsonl')), false)
 })
 
-test('--allow-only replaces the default list', { timeout: 180e3, skip: skip || (process.env.HAZBOX_NO_NET ? 'no network' : !fs.existsSync('/usr/bin/curl') ? 'needs curl' : false) }, () => {
+test('--allow-only replaces the default list', { timeout: 180e3, skip: skip || (!hasPastaBin ? 'needs pasta (passt)' : process.env.HAZBOX_NO_NET ? 'no network' : !fs.existsSync('/usr/bin/curl') ? 'needs curl' : false) }, () => {
   const code = (...a) => hz([...a.slice(0, -1), 'curl', '-sS', '-m', '15', '-o', '/dev/null', '-w', '%{http_code}', a.at(-1)]).stdout
   assert.notEqual(code('--allow-only', 'example.com', 'https://registry.npmjs.org/is-number'), '200')
   assert.equal(code('--allow-only', 'example.com', 'https://example.com'), '200')
@@ -1056,11 +1062,11 @@ test('--events-file: not in hazbox state or a git dir, not through a symlink', {
     for (const f of [path.join(home, '.local/share/hazbox/ev.jsonl'), path.join(proj, '.git/ev.jsonl')]) {
       const r = hz(['--events-file', f, 'true'], wt)
       assert.equal(r.status, 2, `${f}: ${r.stderr}`)
-      assert.match(r.stderr, /where code in a box could write to it/)
+      assert.match(r.stderr, /can't use --events-file .*(hazbox's state|git dir)/)
       assert.equal(fs.existsSync(f), false)
     }
   } finally { sh(proj, 'worktree', 'remove', '--force', wt) }
-  const target = path.join(tmp, 'events-target.txt'), link = path.join(tmp, 'events-link.jsonl')
+  const target = evPath('events-target.txt'), link = evPath('events-link.jsonl')
   fs.writeFileSync(target, 'keep')
   fs.symlinkSync(target, link)
   const r = hz(['--events-file', link, 'true'])
@@ -1083,8 +1089,7 @@ test('--allow-only refuses to run where it can\'t be enforced', { timeout: 180e3
 })
 
 test('--offline --localhost tells the box and the events file which ports it has', { timeout: 180e3, skip: skip || (!hasPastaBin ? 'needs pasta (passt)' : false) }, () => {
-  const file = path.join(tmp, 'events-localhost.jsonl')
-  fs.rmSync(file, { force: true })
+  const file = evPath('events-localhost.jsonl')
   const r = hz(['--offline', '--localhost', '5999', '--events-file', file, 'node', '-e', 'console.log(process.env.HAZBOX_NET)'])
   assert.equal(r.stdout.trim(), 'localhost', r.stderr)
   const start = JSON.parse(fs.readFileSync(file, 'utf8').split('\n')[0])
@@ -1098,4 +1103,57 @@ test('hazbox inside a box refuses even with HAZBOX unset, and the marker can\'t 
   const r = hz(['sh', '-c', `node ${path.join(proj, '.probe/nested.mjs')}; rm -f /run/hazbox-box 2>/dev/null && echo REMOVED; true`])
   assert.match(r.stdout, /REFUSED this is already inside a hazbox box/, r.stderr)
   assert.doesNotMatch(r.stdout, /RAN|REMOVED/)
+})
+
+test('--events-file is refused anywhere a box could write, before anything is written', { timeout: 180e3, skip }, () => {
+  const sub = path.join(proj, 'sub-ev')
+  fs.mkdirSync(sub, { recursive: true })
+  const outside = path.join(home, '.cache/hazbox-events')
+  fs.mkdirSync(outside, { recursive: true })
+  const loose = fs.mkdtempSync(path.join(os.tmpdir(), 'hazbox-ev-'))
+  const link = path.join(proj, 'out-link')
+  fs.rmSync(link, { force: true })
+  fs.symlinkSync(outside, link)
+  try {
+    for (const [f, cwd, args] of [
+      [path.join(proj, 'ev.jsonl'), sub, ['--here']],          // the enclosing project's box can write it
+      [path.join(proj, '.git/ev.jsonl'), sub, ['--here']],     // a git dir above a --here folder
+      [path.join(link, 'ev.jsonl'), proj, []],                 // through a symlink the box could re-point
+      [path.join(loose, 'ev.jsonl'), proj, []],                // a folder under /tmp hazbox would box
+    ]) {
+      const r = hz([...args, '--events-file', f, 'sh', '-c', 'echo RAN'], cwd)
+      assert.equal(r.status, 2, `${f}: ${r.stderr}`)
+      assert.match(r.stderr, /can't use --events-file/)
+      assert.doesNotMatch(r.stdout, /RAN/)
+      assert.equal(fs.existsSync(f), false, f)
+    }
+    // A refusal that comes before the location check writes nothing either.
+    const inProj = path.join(proj, 'ev2.jsonl')
+    for (const args of [['--allow-only', 'a.com', '--offline'], ['--bogus']]) {
+      assert.equal(hz(['--events-file', inProj, ...args, 'true']).status, 2)
+      assert.equal(fs.existsSync(inProj), false)
+    }
+    // A pipe fails at once instead of waiting for a reader; a hard link is refused.
+    const fifo = evPath('ev.fifo')
+    spawnSync('mkfifo', [fifo])
+    const t0 = Date.now()
+    assert.match(hz(['--events-file', fifo, 'true']).stderr, /a pipe/)
+    assert.ok(Date.now() - t0 < 10000)
+    const hard = evPath('ev-hard.jsonl'), other = evPath('ev-other.jsonl')
+    fs.writeFileSync(other, '')
+    fs.linkSync(other, hard)
+    assert.match(hz(['--events-file', hard, 'true']).stderr, /hard links/)
+    // A good file gets the contradiction logged as an error, and no start.
+    const ok = evPath('ev-ok.jsonl')
+    assert.equal(hz(['--events-file', ok, '--allow-only', 'a.com', '--offline', 'true']).status, 2)
+    const ev = fs.readFileSync(ok, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    assert.deepEqual(ev.map(e => e.event), ['error'])
+  } finally { for (const d of [sub, link, loose]) fs.rmSync(d, { recursive: true, force: true }) }
+})
+
+test('repeated --localhost ports work; check survives a socket path of digits', { timeout: 180e3, skip: skip || (!hasPastaBin ? 'needs pasta (passt)' : false) }, () => {
+  const r = hz(['--offline', '--localhost', '5998', '--localhost', '5998,5998', 'sh', '-c', 'echo RAN'])
+  assert.match(r.stdout, /RAN/, r.stderr)
+  const c = spawnSync(process.execPath, [BIN, 'check', '--json'], { cwd: proj, env: { ...env, DBUS_SESSION_BUS_ADDRESS: 'unix:path=99999', SSH_AUTH_SOCK: '99999' }, encoding: 'utf8' })
+  assert.ok(JSON.parse(c.stdout).items.length > 0, c.stderr)
 })

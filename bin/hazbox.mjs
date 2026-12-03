@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs'
-import { HazboxError, EventsFileError, run } from '../src/run.mjs'
+import { HazboxError, run, checkOptions, openEventsFile } from '../src/run.mjs'
 import { validDomain, domainOf } from '../src/proxy.mjs'
-import { openEvents } from '../src/events.mjs'
 import path from 'node:path'
 
 const HELP = `hazbox: run commands and agents where they can see your project and nothing else.
@@ -79,19 +78,23 @@ async function main(argv) {
     else if (a === '--localhost') {
       const ports = (rest.shift() ?? '').split(',')
       if (!ports.every(p => /^\d+$/.test(p) && +p > 0 && +p < 65536)) throw new HazboxError('--localhost needs a port or ports, like --localhost 5432 or --localhost 5432,6379')
-      opts.localhost.push(...ports.map(Number))
+      for (const p of ports.map(Number)) if (!opts.localhost.includes(p)) opts.localhost.push(p)
     }
     else throw new HazboxError(`unknown option ${a}`)
   }
   if (!rest.length) throw new HazboxError('no command given. Try: hazbox npm install')
+  // Checked and opened before anything else, so every later refusal is
+  // logged, and nothing is ever written where a box could write.
+  if (opts.eventsFile) opts.emit = openEventsFile(opts.eventsFile)
+  checkOptions(opts)
   // hazbox --offline x pkg: run options before x apply to it.
   if (rest[0] === 'x') return (await import('../src/x.mjs')).main(rest.slice(1), opts)
   return run(rest, opts)
 }
 
 main(process.argv.slice(2)).then(code => process.exit(code ?? 0), e => {
-  // A refusal is logged too, unless the file's location was the problem.
-  if (cliOpts.eventsFile && !(e instanceof EventsFileError)) try { (cliOpts.emit ?? openEvents(cliOpts.eventsFile))({ event: 'error', message: e instanceof HazboxError ? e.message : String(e) }) } catch {}
+  // A refusal is logged, if the events file was already checked and open.
+  cliOpts.emit?.({ event: 'error', message: e instanceof HazboxError ? e.message : String(e) })
   console.error(e instanceof HazboxError ? `hazbox: ${e.message}` : e)
   process.exit(e instanceof HazboxError ? 2 : 1)
 })

@@ -89,7 +89,8 @@ function listeningPorts() {
 // The timer is cleared so a library caller isn't kept waiting on it.
 function probe(target, ms, onConnect) {
   return new Promise(resolve => {
-    const s = net.connect(target)
+    let s
+    try { s = net.connect(target) } catch { return resolve(onConnect ? 'closed' : false) }
     let t
     const done = v => { clearTimeout(t); s.destroy(); resolve(v) }
     t = setTimeout(() => done(onConnect ? 'closed' : false), ms)
@@ -123,11 +124,12 @@ function findSockets(roots, depth) {
 }
 function safeReal(p) { try { return fs.realpathSync(p) } catch { return p } }
 
-const canConnect = p => p ? probe(p, 1500) : Promise.resolve(false)
+// { path }: a socket path of digits would otherwise be taken as a TCP port.
+const canConnect = p => p ? probe({ path: p }, 1500) : Promise.resolve(false)
 
 // X11 connection setup without auth data. Reply byte 1 = accepted,
 // 0 = refused (needs a cookie), no connection = closed.
-const x11Open = p => probe(p, 1500, s => { const b = Buffer.alloc(12); b[0] = 0x6c; b.writeUInt16LE(11, 2); s.write(b) })
+const x11Open = p => probe({ path: p }, 1500, s => { const b = Buffer.alloc(12); b[0] = 0x6c; b.writeUInt16LE(11, 2); s.write(b) })
 
 const SECRET_NAME = /token|secret|passw|api_?key|access_?key|private_?key|credential|(^|_)auth(_|$)|database_url|(^|_)dsn$|connection_string|kubeconfig|(^|_)pat$/i
 const isSecretName = k => SECRET_NAME.test(k) && k !== 'SSH_AUTH_SOCK' && k !== 'XAUTHORITY'
@@ -194,7 +196,11 @@ export async function check() {
     x11: all(x11Paths.map(pair => all(pair.map(x11Open)))),
     ports: all(portList.map(port => all([canConnectTcp(port), canConnectTcp(port, '::1')]))),
     // A direct connection, the way code that ignores proxy settings would try.
-    net: all(['example.com', '1.1.1.1'].map(host => probe({ host, port: 443 }, 4000))),
+    // Either host answering is enough; don't wait for the other.
+    net: new Promise(resolve => {
+      let left = 2
+      for (const host of ['example.com', '1.1.1.1']) probe({ host, port: 443 }, 4000).then(ok => { if (ok) resolve(true); else if (--left === 0) resolve(false) })
+    }),
   }
 
   add('sockets', 'ssh-agent (push and sign as you)', await pending.ssh, process.env.SSH_AUTH_SOCK ?? '')
@@ -245,7 +251,7 @@ export async function check() {
   const sandboxedHome = process.env.HAZBOX === '1'
   add('reach', sandboxedHome ? 'write to home (throwaway per-project home)' : 'write to your home (persistence, e.g. shell rc)', homeWrite && !sandboxedHome)
 
-  const netOk = (await pending.net).some(Boolean)
+  const netOk = await pending.net
   // Inside hazbox with its proxy, the test above is blocked; say what's left.
   const limited = sandboxedHome && !netOk && process.env.HAZBOX_NET === 'allowed'
   add('network', limited ? 'outbound internet: only the allowed sites (an account there can still carry data out)' : 'outbound internet (send data out)', netOk)
