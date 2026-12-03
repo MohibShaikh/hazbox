@@ -57,7 +57,8 @@ export function gitIdentity(cwd) {
 export function within(p, dir) { return p === dir || p.startsWith(dir + path.sep) }
 export function exists(p) { try { fs.lstatSync(p); return true } catch { return false } }
 export function readTrim(p) { try { return fs.readFileSync(p, 'utf8').trim() } catch { return '' } }
-export function real(p) { try { return fs.realpathSync(p) } catch { return '' } }
+// The native call also gives macOS's stored letter case.
+export function real(p) { try { return fs.realpathSync.native(p) } catch { return '' } }
 function isEmptyDir(p) { try { return fs.readdirSync(p).length === 0 } catch { return false } }
 
 // hazbox's own state, outside anything the box can write. Not
@@ -85,9 +86,13 @@ export function ownDir(p) {
 // core.worktree, which code in an earlier run could have written.
 const isGitDir = d => path.basename(d) === '.git' || (exists(path.join(d, 'HEAD')) && (exists(path.join(d, 'objects')) || exists(path.join(d, 'commondir'))))
 
+// macOS file names ignore letter case, so ~/.SSH is ~/.ssh: compare that way.
+const fold = p => MAC ? p.toLowerCase() : p
+const inside = (a, b) => within(fold(a), fold(b))
+
 export function findProject(cwd, HOME, here = false) {
-  cwd = fs.realpathSync(cwd)
-  const home = fs.realpathSync(HOME)
+  cwd = fs.realpathSync.native(cwd)
+  const home = fs.realpathSync.native(HOME)
   let project = '', marker = ''
   // --here: exactly this folder, even inside a bigger project.
   if (here) project = cwd
@@ -108,15 +113,20 @@ export function findProject(cwd, HOME, here = false) {
   if (!project) {
     throw new HazboxError(`${cwd} doesn't look like a project (no git repo or project file such as package.json). Run from a project, or pass --here to use this folder.`)
   }
-  if (['/tmp', '/var/tmp', '/dev/shm', '/private/tmp', '/private/var/tmp', '/Users/Shared'].includes(project)) throw new HazboxError(`refusing to expose ${project}: it's shared by every program on this machine. Make a folder inside it.`)
+  if (['/tmp', '/var/tmp', '/dev/shm', '/private/tmp', '/private/var/tmp', '/users/shared'].includes(fold(project))) throw new HazboxError(`refusing to expose ${project}: it's shared by every program on this machine. Make a folder inside it.`)
   // Where drives get mounted: a drive plugged in later would land inside.
-  if (['/mnt', '/media', '/Volumes', path.join('/media', os.userInfo().username)].includes(project)) throw new HazboxError(`refusing to expose ${project}: drives get mounted there. Use a folder on the drive instead.`)
-  if (project === '/' || within(home, project)) throw new HazboxError(`refusing to expose ${project}: it contains your home directory`)
-  for (const d of HOME_DENY) {
-    const p = path.join(home, d)
-    if (within(project, p) || within(p, project)) throw new HazboxError(`refusing to expose ${project}: ~/${d} holds credentials or app data`)
+  if (['/mnt', '/media', '/volumes', path.join('/media', os.userInfo().username)].map(fold).includes(fold(project))) throw new HazboxError(`refusing to expose ${project}: drives get mounted there. Use a folder on the drive instead.`)
+  if (project === '/' || inside(home, project)) throw new HazboxError(`refusing to expose ${project}: it contains your home directory`)
+  // Also where each one really is: ~/.ssh may be a link into a dotfiles repo.
+  // Toolchains too, which run outside the box and are read-only inside it.
+  for (const [list, what] of [[HOME_DENY, 'holds credentials or app data'], [TOOL_DIRS, 'holds programs you run outside the box']]) {
+    for (const d of list) {
+      for (const p of new Set([path.join(home, d), real(path.join(home, d))].filter(Boolean))) {
+        if (inside(project, p) || inside(p, project)) throw new HazboxError(`refusing to expose ${project}: ~/${d}${p === path.join(home, d) ? '' : ` (${p})`} ${what}`)
+      }
+    }
   }
-  for (const d of SYSTEM_DENY) if (within(project, d) && !TEMP_OK.some(t => project !== t && within(project, t))) throw new HazboxError(`refusing to expose system directory ${project}`)
+  for (const d of SYSTEM_DENY) if (inside(project, d) && !TEMP_OK.some(t => fold(project) !== fold(t) && inside(project, t))) throw new HazboxError(`refusing to expose system directory ${project}`)
   return project
 }
 
@@ -500,9 +510,7 @@ function hostBlocks(ip) {
 }
 
 export async function run(cmd, opts = {}) {
-  // Not a security control (nesting fails anyway); a clear message.
-  if (process.env.HAZBOX === '1' || exists('/run/hazbox-box')) throw new HazboxError("this is already inside a hazbox box, and a box can't start another. Run the command directly. Nothing was run.")
-  checkOptions(opts)
+  preflight(opts)
   if (opts.eventsFile && !opts.emit) opts.emit = openEventsFile(opts.eventsFile)
   if (MAC) return (await import('./mac.mjs')).runMac(cmd, opts)
   if (process.platform !== 'linux') throw new HazboxError(`hazbox run supports Linux and macOS; this is ${process.platform}. Nothing was run.`)
@@ -534,7 +542,7 @@ export async function run(cmd, opts = {}) {
   // pasta, the box shares your network and the limit can't be enforced.
   let proxy = null
   if (!opts.offline && !opts.openNet) {
-    try { proxy = await startProxy({ allow: allowList(opts), onBlock: blockReporter(opts.emit) }) } catch (e) { claim?.release(); reg.release(); throw e }
+    try { proxy = await startProxy({ allow: allowList(opts), onBlock: blockReporter(opts.emit, opts.allowOnly) }) } catch (e) { claim?.release(); reg.release(); throw e }
     Object.assign(boxEnv, proxyEnv(proxy.port, boxEnv.PATH.split(':').filter(d => !d.startsWith('/run/')), boxEnv.NODE_OPTIONS))
     if (!pasta) console.error(`hazbox: without pasta, the box's network can't be limited to the allowed sites; only programs that use the proxy settings are. ${info.pastaError ? '`hazbox check` shows how to fix pasta here.' : NO_PASST.split('\n')[1] ?? ''}`)
   }
@@ -819,8 +827,17 @@ function probePasta(pastaBin, bwrap) {
 const NO_PASST = 'Code in the box can reach services listening on your localhost (databases, dev tools, local AI proxies).\nInstall passt to close that: sudo apt install passt   (dnf/pacman: passt)'
 // Flags that can't both hold.
 export function checkOptions(opts) {
-  const pairs = [['allowOnly', '--allow-only', 'openNet', '--open-net'], ['allowOnly', '--allow-only', 'offline', '--offline'], ['offline', '--offline', 'openNet', '--open-net']]
+  const pairs = [['allowOnly', '--allow-only', 'allowAdded', '--allow'], ['allowOnly', '--allow-only', 'openNet', '--open-net'], ['allowOnly', '--allow-only', 'offline', '--offline'], ['offline', '--offline', 'openNet', '--open-net']]
   for (const [a, an, b, bn] of pairs) if (opts[a] && opts[b]) throw new HazboxError(`${an} and ${bn} contradict each other; pick one. Nothing was run.`)
+}
+
+// What can refuse a run before anything is set up, so `x` can ask first too.
+export function preflight(opts) {
+  // Not a security control (nesting fails anyway); a clear message.
+  if (process.env.HAZBOX === '1' || exists('/run/hazbox-box')) throw new HazboxError("this is already inside a hazbox box, and a box can't start another. Run the command directly. Nothing was run.")
+  checkOptions(opts)
+  const needs = opts.allowOnly ? '--allow-only' : opts.offline && opts.localhost?.length ? '--offline with --localhost' : ''
+  if (needs && !MAC && process.platform === 'linux' && findBwrap() && !netLimitEnforced()) throw new HazboxError(`${needs} needs pasta (the passt package), which ${findBin('pasta') ? "can't start here; `hazbox check` shows the fix" : 'is not installed'}. Nothing was run.`)
 }
 
 // The events file is the orchestrator's record of what a box did, so no box
@@ -832,24 +849,43 @@ export function checkOptions(opts) {
 class EventsFileError extends HazboxError {}
 export { EventsFileError }
 export function openEventsFile(file) {
-  const refuse = why => { throw new EventsFileError(`can't use --events-file ${file}: ${why}. Put it in a folder no box can be given, such as ~/.cache/hazbox-events. Nothing was run.`) }
-  // The native call also gives macOS's stored letter case.
-  const realN = p => { try { return fs.realpathSync.native(p) } catch { return '' } }
-  const dir = path.dirname(file)
-  if (!realN(dir)) refuse(`${dir} doesn't exist`)
-  const home = os.homedir()
-  const data = [dataDir(), path.join(realN(home) || home, '.local/share/hazbox'), realN(dataDir())].filter(Boolean)
-  for (const start of new Set([dir, realN(dir)])) {
+  const refuse = why => { throw new EventsFileError(`can't use --events-file ${file}: ${why}. Put it in a folder no box can be given, such as ~/.cache/hazbox-events (create it first). Nothing was run.`) }
+  if (file.split(/[\\/]/).includes('..')) refuse('it has a .. in it')
+  const home = real(os.homedir())
+  if (!home) refuse(`your home (${os.homedir()}) doesn't exist`)
+  // Follow the path one name at a time. Every folder holding a symlink on the
+  // way decides where the path leads, so it must be as safe as the end.
+  const linkDirs = []
+  const resolve = (p, hops = 0) => {
+    if (hops > 40) refuse('it goes through too many symlinks')
+    let cur = '/'
+    for (const name of path.resolve(p).split(path.sep).filter(Boolean)) {
+      const next = path.join(cur, name)
+      let st
+      try { st = fs.lstatSync(next) } catch (e) { refuse(e.code === 'ENOENT' ? `${next} doesn't exist` : `can't look at ${next} (${e.code})`) }
+      if (st.isSymbolicLink()) { linkDirs.push(cur); cur = resolve(path.resolve(cur, fs.readlinkSync(next)), hops + 1) }
+      else cur = next
+    }
+    return cur
+  }
+  const dir = resolve(path.dirname(path.resolve(file)))
+  const data = [dataDir(), path.join(home, '.local/share/hazbox'), real(dataDir())].filter(Boolean)
+  for (const start of new Set([dir, ...linkDirs])) {
     for (let d = start; ; d = path.dirname(d)) {
-      if (data.some(w => within(d, w))) refuse(`it is in hazbox's state, where boxes keep their homes`)
+      if (data.some(w => inside(d, w))) refuse(`it is in hazbox's state, where boxes keep their homes`)
       if (isGitDir(d)) refuse(`it is in the git dir ${d}, which --git-write lets a box write`)
-      let boxable = false
-      try { findProject(d, home, true); boxable = true } catch {}
+      let boxable = true
+      try { findProject(d, home, true) } catch (e) {
+        // Only hazbox saying no means no box can get this folder.
+        if (!(e instanceof HazboxError)) refuse(`couldn't check ${d} (${e.code ?? e.message})`)
+        boxable = false
+      }
       if (boxable) refuse(`a box can be given ${d} as its project and write there`)
       if (d === path.dirname(d)) break
     }
   }
-  try { return openEvents(file) } catch (e) {
+  // Open the resolved path, so no symlink can be swapped in between.
+  try { return openEvents(path.join(dir, path.basename(file))) } catch (e) {
     refuse(e.code === 'ELOOP' ? 'it is a symlink' : e.code === 'ENXIO' ? 'it is a pipe' : e.message)
   }
 }

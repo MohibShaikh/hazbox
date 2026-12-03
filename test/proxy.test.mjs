@@ -52,6 +52,7 @@ function connect(port, target) {
     let buf = ''
     s.on('data', d => { buf += d; if (buf.includes('\r\n\r\n')) { s.destroy(); resolve(buf.split('\r\n')[0]) } })
     s.on('error', e => resolve(`error ${e.code}`))
+    setTimeout(() => { s.destroy(); resolve('timeout') }, 5000)
   })
 }
 
@@ -96,4 +97,28 @@ test('CLI: contradicting network flags are refused, for x too, before any fetch'
     assert.equal(r.status, 2, r.stderr)
     assert.match(r.stderr, /contradict each other/)
   }
+})
+
+test('a CONNECT without a port gets a 400 and is not reported as a blocked site', async () => {
+  const blocked = []
+  const p = await startProxy({ allow: ['example.com'], onBlock: (...a) => blocked.push(a) })
+  try {
+    assert.match(await connect(p.port, 'foo'), /400/)
+    assert.equal(blocked.length, 0)
+  } finally { p.close() }
+})
+
+test('CLI: --allow with --allow-only is refused; x checks nesting and --allow-only before any fetch', () => {
+  const dead = { ...process.env, HTTPS_PROXY: 'http://127.0.0.1:9', HAZBOX: '' }
+  const r = spawnSync(process.execPath, [BIN, '--allow', 'b.com', '--allow-only', 'a.com', 'true'], { encoding: 'utf8' })
+  assert.equal(r.status, 2)
+  assert.match(r.stderr, /--allow-only and --allow contradict/)
+  if (!['linux', 'darwin'].includes(process.platform)) return
+  // A package that isn't on npm: a fetch would fail with "not found" instead.
+  const nested = spawnSync(process.execPath, [BIN, 'x', '-y', 'no-such-package-hazbox-test'], { encoding: 'utf8', env: { ...dead, HAZBOX: '1' } })
+  assert.equal(nested.status, 2)
+  assert.match(nested.stderr, /already inside a hazbox box/)
+  const only = spawnSync(process.execPath, [BIN, '--allow-only', 'a.com', 'x', '-y', 'no-such-package-hazbox-test'], { encoding: 'utf8', env: dead })
+  assert.equal(only.status, 2)
+  assert.match(only.stderr, /registry\.npmjs\.org|needs pasta/)
 })

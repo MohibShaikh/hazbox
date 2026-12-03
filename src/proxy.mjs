@@ -115,7 +115,9 @@ export function startProxy({ allow, onBlock = () => {} }) {
   server.on('connect', async (req, sock, head) => {
     sock.on('error', () => {})
     const m = req.url.match(/^\[?([^\]]+?)\]?:(\d+)$/)
-    const host = m?.[1], port = +m?.[2]
+    // Not host:port at all: a malformed request, not a site to report.
+    if (!m) { sock.end('HTTP/1.1 400 Bad Request\r\n\r\n'); return }
+    const host = m[1], port = +m[2]
     const why = check(host, port)
     if (why) return deny(sock, host ?? req.url, port, why)
     let ip
@@ -167,7 +169,7 @@ export function proxyEnv(port, bins = [], nodeOptions = '') {
 }
 
 // Prints each blocked host once per run.
-export function blockReporter(emit = () => {}) {
+export function blockReporter(emit = () => {}, allowOnly = false) {
   const seen = new Set()
   return (host, port, why) => {
     const key = `${host}:${port}`
@@ -176,7 +178,7 @@ export function blockReporter(emit = () => {}) {
     if (seen.size >= 50) { if (seen.size === 50) { seen.add(''); process.stderr.write('hazbox: blocked more than 50 sites; not listing more.\n'); emit({ event: 'blocked', more: true }) } return }
     seen.add(key)
     emit({ event: 'blocked', host, port, reason: why })
-    const hint = why.includes('allowed list') ? ` To allow it: hazbox --allow ${host} <command>, or add it to ~/.config/hazbox/allow.` : ''
+    const hint = !why.includes('allowed list') ? '' : allowOnly ? ` To allow it, add it to the --allow-only list.` : ` To allow it: hazbox --allow ${host} <command>, or add it to ~/.config/hazbox/allow.`
     process.stderr.write(`hazbox: blocked a connection to ${host}:${port}: ${why}.${hint}\n`)
   }
 }

@@ -87,23 +87,46 @@ function listeningPorts() {
 
 // Opens a connection and settles once: connected, refused, or timed out.
 // The timer is cleared so a library caller isn't kept waiting on it.
+// At most 64 at once: running out of file descriptors would look like
+// "refused" and report an open socket as blocked.
+const MAX_OPEN = 64
+let open = 0
+const waiting = []
+const release = () => { const next = waiting.shift(); if (next) next(); else open-- }
 function probe(target, ms, onConnect) {
-  return new Promise(resolve => {
-    let s
-    try { s = net.connect(target) } catch { return resolve(onConnect ? 'closed' : false) }
-    let t
-    const done = v => { clearTimeout(t); s.destroy(); resolve(v) }
-    t = setTimeout(() => done(onConnect ? 'closed' : false), ms)
-    if (onConnect) {
-      s.on('connect', () => onConnect(s))
-      s.once('data', d => done(d[0] === 1 ? 'open' : 'needs-cookie'))
-      s.on('close', () => done('closed'))
-      s.on('error', () => done('closed'))
-    } else {
-      s.on('connect', () => done(true))
-      s.on('error', () => done(false))
+  const miss = onConnect ? 'closed' : false
+  let cancelled = false, finish, tries = 0
+  const p = new Promise(resolve => {
+    const start = () => {
+      if (cancelled) { release(); return resolve(miss) }
+      let s
+      try { s = net.connect(target) } catch { release(); return resolve(miss) }
+      let t, settled = false
+      const done = v => { if (settled) return; settled = true; clearTimeout(t); s.destroy(); release(); resolve(v) }
+      finish = done
+      t = setTimeout(() => done(miss), ms)
+      // Out of file descriptors says nothing about the socket: try again
+      // shortly, keeping this slot, as other probes finish.
+      const failed = e => {
+        if (e?.code !== 'EMFILE' || tries++ >= 200 || settled) return done(onConnect ? 'closed' : false)
+        settled = true; clearTimeout(t); s.destroy()
+        setTimeout(start, 10)
+      }
+      if (onConnect) {
+        s.on('connect', () => onConnect(s))
+        s.once('data', d => done(d[0] === 1 ? 'open' : 'needs-cookie'))
+        s.on('close', () => { if (!settled) setImmediate(() => done('closed')) })
+        s.on('error', failed)
+      } else {
+        s.on('connect', () => done(true))
+        s.on('error', failed)
+      }
     }
+    if (open < MAX_OPEN) { open++; start() } else waiting.push(start)
   })
+  // Stop waiting on it: closes the socket and clears its timer.
+  p.cancel = () => { cancelled = true; finish?.(miss) }
+  return p
 }
 
 const canConnectTcp = (port, host = '127.0.0.1') => probe({ port, host }, 800)
@@ -198,8 +221,9 @@ export async function check() {
     // A direct connection, the way code that ignores proxy settings would try.
     // Either host answering is enough; don't wait for the other.
     net: new Promise(resolve => {
-      let left = 2
-      for (const host of ['example.com', '1.1.1.1']) probe({ host, port: 443 }, 4000).then(ok => { if (ok) resolve(true); else if (--left === 0) resolve(false) })
+      const ps = ['example.com', '1.1.1.1'].map(host => probe({ host, port: 443 }, 4000))
+      let left = ps.length
+      for (const p of ps) p.then(ok => { if (ok) { for (const q of ps) q.cancel(); resolve(true) } else if (--left === 0) resolve(false) })
     }),
   }
 

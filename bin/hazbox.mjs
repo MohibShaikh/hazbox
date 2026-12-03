@@ -2,7 +2,6 @@
 import { readFileSync } from 'node:fs'
 import { HazboxError, run, checkOptions, openEventsFile } from '../src/run.mjs'
 import { validDomain, domainOf } from '../src/proxy.mjs'
-import path from 'node:path'
 
 const HELP = `hazbox: run commands and agents where they can see your project and nothing else.
 
@@ -23,7 +22,8 @@ Run options (before the command):
   --allow-only DOMAIN  allow only these domains, instead of the defaults plus them (repeatable, or a,b)
   --open-net         let the box reach the whole internet, not only the allowed domains
   --events-file FILE append what hazbox does (start, blocked sites, errors, exit) to FILE as
-                     JSON lines, apart from the command's output. FILE must be outside the project
+                     JSON lines, apart from the command's output. FILE must be in a folder no box
+                     can be given, such as ~/.cache/hazbox-events
   --git-write        allow git commits inside (hooks and config stay read-only)
   --here             use exactly this folder as the project, even inside a bigger one
 
@@ -66,11 +66,13 @@ async function main(argv) {
       if (!ds.every(validDomain)) throw new HazboxError(`${a} needs a domain or domains, like ${a} api.stripe.com or ${a} .example.com`)
       opts.allow.push(...ds)
       if (a === '--allow-only') opts.allowOnly = true
+      else opts.allowAdded = true
     }
     else if (a === '--events-file') {
       const f = rest.shift()
       if (!f) throw new HazboxError('--events-file needs a file path')
-      opts.eventsFile = path.resolve(f)
+      // As typed: a .. in it is refused, not resolved away.
+      opts.eventsFile = f
     }
     else if (a === '--open-net') opts.openNet = true
     else if (a === '--here') opts.here = true

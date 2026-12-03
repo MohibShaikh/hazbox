@@ -2,7 +2,8 @@
 // then runs that exact version inside the box.
 import readline from 'node:readline/promises'
 import os from 'node:os'
-import { run as runBox, findProject, HazboxError, netLimitEnforced, checkOptions } from './run.mjs'
+import { run as runBox, findProject, HazboxError, netLimitEnforced, checkOptions, preflight } from './run.mjs'
+import { allowed } from './proxy.mjs'
 
 const DAY = 86400e3
 
@@ -25,9 +26,17 @@ export async function card(spec) {
   const at = spec.lastIndexOf('@')
   const name = at > 0 ? spec.slice(0, at) : spec
   const want = at > 0 ? spec.slice(at + 1) : 'latest'
-  // The download count doesn't depend on the registry document; fetch both at once.
-  const downloads = fetch(`https://api.npmjs.org/downloads/point/last-week/${name}`, { signal: AbortSignal.timeout(10000) })
-    .then(r => r.json()).catch(() => ({}))
+  // The download count doesn't depend on the registry document; fetch both
+  // at once, and drop it if the registry lookup fails.
+  const stop = new AbortController()
+  const timer = setTimeout(() => stop.abort(), 10000)
+  timer.unref()
+  const downloads = fetch(`https://api.npmjs.org/downloads/point/last-week/${name}`, { signal: stop.signal })
+    .then(r => r.json()).catch(() => ({})).finally(() => clearTimeout(timer))
+  try { return await cardFrom(name, want, downloads) } catch (e) { stop.abort(); throw e }
+}
+
+async function cardFrom(name, want, downloads) {
   const res = await fetch(`https://registry.npmjs.org/${name.replace('/', '%2f')}`, { signal: AbortSignal.timeout(15000) })
   if (!res.ok) throw new HazboxError(`${name} not found on npm (HTTP ${res.status})`)
   const doc = JSON.parse(await readCapped(res, 100e6))
@@ -102,7 +111,13 @@ export async function main(argv, run = {}) {
   const spec = argv.shift()
   if (!spec) throw new HazboxError('usage: hazbox x [-y] [--json] [--offline] [--here] <package>[@version] [args...]')
   // Check the flags and the folder before fetching anything, so a refusal comes first.
-  checkOptions({ ...run, offline: f.offline })
+  const boxOpts = { ...run, offline: f.offline, here: f.here }
+  if (f.json) checkOptions(boxOpts)
+  else if (['linux', 'darwin'].includes(process.platform)) {
+    preflight(boxOpts)
+    // npx in the box downloads the package from the registry.
+    if (boxOpts.allowOnly && !f.offline && !allowed('registry.npmjs.org', boxOpts.allow ?? [])) throw new HazboxError('npx in the box needs registry.npmjs.org, which isn\'t in your --allow-only list. Add it. Nothing was run.')
+  }
   if (!f.json && ['linux', 'darwin'].includes(process.platform)) findProject(process.cwd(), os.homedir(), f.here)
   const c = clean(await card(spec))
   if (f.json) { console.log(JSON.stringify(c, null, 2)); return 0 }
@@ -114,7 +129,7 @@ export async function main(argv, run = {}) {
   published  ${c.published ?? '?'}${c.ageDays !== null ? ` (${c.ageDays}d ago)` : ''} by ${c.publisher ?? '?'}
   usage      ${c.weeklyDownloads?.toLocaleString('en-US') ?? '?'} downloads/week · ${size(c.unpackedSize)} · ${c.dependencies} deps
   source     ${src} · ${c.repository ?? 'no repo listed'}
-  it gets    ${boxed ? `this project only · no secrets · network: ${f.offline ? (run.localhost?.length ? `none but localhost:${run.localhost.join(',')}` : 'none') : run.openNet ? 'all' : netLimitEnforced() ? 'allowed sites only' : 'all (allowlist not enforced: pasta is missing or broken)'}` : `NOT SANDBOXED (hazbox runs commands on Linux and macOS only)`}
+  it gets    ${boxed ? `this project only · no secrets · network: ${f.offline ? (run.localhost?.length ? `none but localhost:${run.localhost.join(',')}` : 'none') : run.openNet ? 'all' : netLimitEnforced() ? (run.allowOnly ? `only ${run.allow.join(', ')}` : 'allowed sites only') : 'all (allowlist not enforced: pasta is missing or broken)'}` : `NOT SANDBOXED (hazbox runs commands on Linux and macOS only)`}
 ${c.warnings.length ? c.warnings.map(x => `  ⚠ ${x}`).join('\n') : '  no warnings'}
 
 `)
@@ -124,8 +139,8 @@ ${c.warnings.length ? c.warnings.map(x => `  ⚠ ${x}`).join('\n') : '  no warni
     const rl = readline.createInterface({ input: process.stdin, output: process.stderr })
     const ans = (await rl.question('  run it? [y/N] ')).trim().toLowerCase()
     rl.close()
-    if (ans !== 'y' && ans !== 'yes') return 1
+    if (ans !== 'y' && ans !== 'yes') { run.emit?.({ event: 'error', message: 'you said no at the prompt; nothing was run' }); return 1 }
   }
   // npx --offline: use the cache only, instead of retrying the network.
-  return runBox(['npx', '--yes', ...(f.offline ? ['--offline'] : []), `${c.package}@${c.version}`, ...argv], { ...run, offline: f.offline, here: f.here })
+  return runBox(['npx', '--yes', ...(f.offline ? ['--offline'] : []), `${c.package}@${c.version}`, ...argv], boxOpts)
 }

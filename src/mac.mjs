@@ -163,7 +163,7 @@ exit $s
     bins.unshift(dir)
   }
 
-  const proxy = !opts.offline && !opts.openNet ? await startProxy({ allow: allowList(opts), onBlock: blockReporter(opts.emit) }) : null
+  const proxy = !opts.offline && !opts.openNet ? await startProxy({ allow: allowList(opts), onBlock: blockReporter(opts.emit, opts.allowOnly) }) : null
   const profile = macProfile({ home: HOME, project, fakeHome, fakeTmp, readOnly, git, gitWrite: opts.gitWrite, offline: opts.offline, localPorts: opts.localhost ?? [], proxyPort: proxy?.port ?? 0 })
   const profileFile = path.join(state, `sandbox.${process.pid}.sb`)
   fs.writeFileSync(profileFile, profile)

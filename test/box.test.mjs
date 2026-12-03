@@ -1157,3 +1157,43 @@ test('repeated --localhost ports work; check survives a socket path of digits', 
   const c = spawnSync(process.execPath, [BIN, 'check', '--json'], { cwd: proj, env: { ...env, DBUS_SESSION_BUS_ADDRESS: 'unix:path=99999', SSH_AUTH_SOCK: '99999' }, encoding: 'utf8' })
   assert.ok(JSON.parse(c.stdout).items.length > 0, c.stderr)
 })
+
+test('--events-file: a fresh home, a chain of symlinks through a project, and .. are refused', { timeout: 180e3, skip }, () => {
+  const inProj = path.join(proj, 'ev-fresh.jsonl')
+  const fresh = hz(['--events-file', inProj, 'true'], proj, { HOME: path.join(tmp, 'not-yet-a-home') })
+  assert.equal(fresh.status, 2, fresh.stderr)
+  assert.equal(fs.existsSync(inProj), false)
+  const cache = path.join(home, '.cache')
+  const real = path.join(cache, 'ev-real'), hop = path.join(cache, 'ev-hop'), mid = path.join(proj, 'ev-mid')
+  fs.mkdirSync(real, { recursive: true })
+  for (const l of [hop, mid]) fs.rmSync(l, { force: true })
+  fs.symlinkSync(real, mid)   // a link the project's box could re-point
+  fs.symlinkSync(mid, hop)    // reached through a link in ~/.cache
+  try {
+    const r = hz(['--events-file', path.join(hop, 'ev.jsonl'), 'true'])
+    assert.equal(r.status, 2, r.stderr)
+    assert.match(r.stderr, /a box can be given .*proj as its project/)
+    const dots = hz(['--events-file', `${real}/../ev-real/ev.jsonl`, 'true'])
+    assert.equal(dots.status, 2)
+    assert.match(dots.stderr, /a \.\. in it/)
+  } finally { for (const l of [hop, mid]) fs.rmSync(l, { force: true }) }
+})
+
+test('a credential folder that links into a project, or a toolchain folder, is never the project', { timeout: 60e3, skip }, () => {
+  const dots = path.join(home, 'code/dots')
+  fs.mkdirSync(path.join(dots, 'kube'), { recursive: true })
+  fs.writeFileSync(path.join(dots, 'package.json'), '{}')
+  const kube = path.join(home, '.kube')
+  fs.rmSync(kube, { recursive: true, force: true })
+  fs.symlinkSync(path.join(dots, 'kube'), kube)
+  const oc = path.join(home, '.opencode')
+  fs.mkdirSync(path.join(oc, 'bin'), { recursive: true })
+  try {
+    for (const [cwd, args] of [[dots, []], [path.join(dots, 'kube'), ['--here']], [oc, ['--here']]]) {
+      const r = hz([...args, 'sh', '-c', 'echo RAN'], cwd)
+      assert.equal(r.status, 2, `${cwd}: ${r.stderr}`)
+      assert.match(r.stderr, /holds (credentials|programs you run outside)/)
+      assert.doesNotMatch(r.stdout, /RAN/)
+    }
+  } finally { fs.rmSync(kube, { force: true }); fs.rmSync(dots, { recursive: true, force: true }) }
+})

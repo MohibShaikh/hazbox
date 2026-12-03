@@ -318,3 +318,10 @@ test('--offline --localhost reaches only that port; --allow-only and --events-fi
   assert.ok(ev.some(e => e.event === 'blocked' && e.host === 'example.com'), JSON.stringify(ev))
   assert.equal(ev.at(-1).event, 'exit')
 })
+
+test('a credential folder typed in other letter case is still refused', { skip }, () => {
+  fs.mkdirSync(path.join(home, '.ssh'), { recursive: true })
+  const r = hz(['--here', 'true'], path.join(home, '.SSH'))
+  assert.equal(r.status, 2, r.stderr)
+  assert.match(r.stderr, /holds credentials/)
+})
