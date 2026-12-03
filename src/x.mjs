@@ -25,6 +25,9 @@ export async function card(spec) {
   const at = spec.lastIndexOf('@')
   const name = at > 0 ? spec.slice(0, at) : spec
   const want = at > 0 ? spec.slice(at + 1) : 'latest'
+  // The download count doesn't depend on the registry document; fetch both at once.
+  const downloads = fetch(`https://api.npmjs.org/downloads/point/last-week/${name}`, { signal: AbortSignal.timeout(10000) })
+    .then(r => r.json()).catch(() => ({}))
   const res = await fetch(`https://registry.npmjs.org/${name.replace('/', '%2f')}`, { signal: AbortSignal.timeout(15000) })
   if (!res.ok) throw new HazboxError(`${name} not found on npm (HTTP ${res.status})`)
   const doc = JSON.parse(await readCapped(res, 100e6))
@@ -36,8 +39,7 @@ export async function card(spec) {
   const ordered = Object.keys(doc.versions).filter(k => doc.time?.[k]).sort((a, b) => new Date(doc.time[a]) - new Date(doc.time[b]))
   const prev = doc.versions[ordered[ordered.indexOf(version) - 1]]
   const scripts = ['preinstall', 'install', 'postinstall'].filter(s => v.scripts?.[s])
-  const dl = await fetch(`https://api.npmjs.org/downloads/point/last-week/${name}`, { signal: AbortSignal.timeout(10000) })
-    .then(r => r.json()).catch(() => ({}))
+  const dl = await downloads
 
   const c = {
     package: name, version,

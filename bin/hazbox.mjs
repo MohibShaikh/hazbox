@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs'
-import { HazboxError, run } from '../src/run.mjs'
+import { HazboxError, EventsFileError, run } from '../src/run.mjs'
 import { validDomain, domainOf } from '../src/proxy.mjs'
 import { openEvents } from '../src/events.mjs'
 import path from 'node:path'
@@ -72,7 +72,6 @@ async function main(argv) {
       const f = rest.shift()
       if (!f) throw new HazboxError('--events-file needs a file path')
       opts.eventsFile = path.resolve(f)
-      opts.emit = openEvents(opts.eventsFile)
     }
     else if (a === '--open-net') opts.openNet = true
     else if (a === '--here') opts.here = true
@@ -91,7 +90,8 @@ async function main(argv) {
 }
 
 main(process.argv.slice(2)).then(code => process.exit(code ?? 0), e => {
-  cliOpts.emit?.({ event: 'error', message: e instanceof HazboxError ? e.message : String(e) })
+  // A refusal is logged too, unless the file's location was the problem.
+  if (cliOpts.eventsFile && !(e instanceof EventsFileError)) try { (cliOpts.emit ?? openEvents(cliOpts.eventsFile))({ event: 'error', message: e instanceof HazboxError ? e.message : String(e) }) } catch {}
   console.error(e instanceof HazboxError ? `hazbox: ${e.message}` : e)
   process.exit(e instanceof HazboxError ? 2 : 1)
 })

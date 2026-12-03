@@ -169,8 +169,8 @@ exit $s
   fs.writeFileSync(profileFile, profile)
 
   // HAZBOX_NET tells `hazbox check` inside which network the box has.
-  const boxEnv = { HOME: fakeHome, TMPDIR: fakeTmp + '/', PATH: bins.join(':'), HAZBOX: '1', HAZBOX_NET: opts.offline ? 'none' : proxy ? 'allowed' : 'open' }
-  opts.emit?.({ event: 'start', project, network: boxEnv.HAZBOX_NET, pid: process.pid })
+  const boxEnv = { HOME: fakeHome, TMPDIR: fakeTmp + '/', PATH: bins.join(':'), HAZBOX: '1', HAZBOX_NET: opts.offline ? (opts.localhost?.length ? 'localhost' : 'none') : proxy ? 'allowed' : 'open' }
+  opts.emit?.({ event: 'start', project, network: boxEnv.HAZBOX_NET, ...(opts.localhost?.length ? { localhost: opts.localhost } : {}), pid: process.pid })
   for (const k of [...ENV_ALLOW, ...(opts.extraEnv ?? [])]) if (env[k] != null) boxEnv[k] = env[k]
   if (proxy) Object.assign(boxEnv, proxyEnv(proxy.port, bins, boxEnv.NODE_OPTIONS))
   if (!(opts.extraEnv ?? []).includes('NPM_CONFIG_UPDATE_NOTIFIER')) boxEnv.NPM_CONFIG_UPDATE_NOTIFIER = 'false'

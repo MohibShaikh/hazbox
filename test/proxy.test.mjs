@@ -74,3 +74,26 @@ test('allowList: defaults plus --allow; --allow-only replaces them', () => {
   assert.deepEqual(allowList({ allow: ['a.com'], allowOnly: true }), ['a.com'])
   assert.ok(DEFAULT_ALLOW.length > 10)
 })
+
+test('blockReporter logs each site once, and past 50 says so once', async () => {
+  const { blockReporter } = await import('../src/proxy.mjs')
+  const ev = [], w = process.stderr.write
+  process.stderr.write = () => true
+  try {
+    const r = blockReporter(e => ev.push(e))
+    for (let i = 0; i < 3; i++) r('a.com', 443, 'not on the allowed list')
+    for (let i = 0; i < 60; i++) r(`h${i}.com`, 443, 'not on the allowed list')
+    r('z.com', 443, 'not on the allowed list')
+  } finally { process.stderr.write = w }
+  assert.equal(ev.filter(e => e.host === 'a.com').length, 1)
+  assert.equal(ev.filter(e => e.host).length, 50)
+  assert.equal(ev.filter(e => e.more).length, 1)
+})
+
+test('CLI: --allow-only with --open-net or --offline is refused', () => {
+  for (const f of ['--open-net', '--offline']) {
+    const r = spawnSync(process.execPath, [BIN, '--allow-only', 'a.com', f, 'true'], { encoding: 'utf8' })
+    assert.equal(r.status, 2, r.stderr)
+    assert.match(r.stderr, /contradict each other/)
+  }
+})

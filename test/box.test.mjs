@@ -1003,11 +1003,99 @@ test('--events-file logs start, blocked sites and exit as JSON lines, outside th
   // Inside the project, where the box could forge lines, it's refused.
   const inside = hz(['--events-file', path.join(proj, 'ev.jsonl'), 'true'])
   assert.equal(inside.status, 2)
-  assert.match(inside.stderr, /inside the project/)
+  assert.match(inside.stderr, /where code in a box could write to it/)
+  assert.equal(fs.existsSync(path.join(proj, 'ev.jsonl')), false)
 })
 
 test('--allow-only replaces the default list', { timeout: 180e3, skip: skip || (process.env.HAZBOX_NO_NET ? 'no network' : !fs.existsSync('/usr/bin/curl') ? 'needs curl' : false) }, () => {
   const code = (...a) => hz([...a.slice(0, -1), 'curl', '-sS', '-m', '15', '-o', '/dev/null', '-w', '%{http_code}', a.at(-1)]).stdout
   assert.notEqual(code('--allow-only', 'example.com', 'https://registry.npmjs.org/is-number'), '200')
   assert.equal(code('--allow-only', 'example.com', 'https://example.com'), '200')
+})
+
+test('a git dir, or a folder inside one, is never the project', { timeout: 60e3, skip }, () => {
+  const bare = path.join(home, 'code/bare-repo')
+  spawnSync('git', ['init', '-q', '--bare', bare])
+  // (Without --here, a folder in .git finds the project above it, which is fine.)
+  for (const [cwd, args] of [[path.join(proj, '.git'), ['--here']], [path.join(proj, '.git/hooks'), ['--here']], [bare, ['--here']]]) {
+    const r = hz([...args, 'true'], cwd)
+    assert.equal(r.status, 2, `${cwd} ${args}: ${r.stderr}`)
+    assert.match(r.stderr, /a git dir, whose hooks and config git runs outside/)
+  }
+})
+
+test('--offline: a server in the box is not forwarded to this machine', { timeout: 180e3, skip: skip || (!hasPastaBin ? 'needs pasta (passt)' : false) }, async () => {
+  const free = () => new Promise(r => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)) }) })
+  const lp = await free(), q = await free()
+  const inBox = `require('net').createServer(c=>c.end('box')).listen(${q},'127.0.0.1',()=>console.log('READY'));setTimeout(()=>process.exit(),6000)`
+  const reachable = async args => {
+    const c = spawn(process.execPath, [BIN, ...args, 'node', '-e', inBox], { cwd: proj, env })
+    let out = ''
+    c.stdout.on('data', d => out += d)
+    const closed = new Promise(r => c.on('close', r))
+    for (let i = 0; i < 100 && !out.includes('READY'); i++) await new Promise(r => setTimeout(r, 100))
+    assert.match(out, /READY/)
+    // pasta picks up new listeners in the box about once a second.
+    await new Promise(r => setTimeout(r, 2500))
+    const ok = await new Promise(r => { const s = net.connect(q, '127.0.0.1'); s.on('connect', () => { s.destroy(); r(true) }); s.on('error', () => r(false)) })
+    c.kill('SIGTERM')
+    await closed
+    return ok
+  }
+  assert.equal(await reachable(['--offline', '--localhost', String(lp)]), false)
+  // Control: the default network forwards it, so the check above can see one.
+  if (pastaOn()) assert.equal(await reachable([]), true)
+})
+
+test('--events-file: not in hazbox state or a git dir, not through a symlink', { timeout: 180e3, skip }, () => {
+  const wt = path.join(tmp, 'wt-events')
+  if (sh(proj, 'rev-parse', '-q', '--verify', 'HEAD').status !== 0) sh(proj, 'commit', '-q', '--allow-empty', '-m', 'init')
+  assert.equal(sh(proj, 'worktree', 'add', '-q', '--detach', wt).status, 0)
+  try {
+    // From the worktree, the main repo's .git is a git dir outside the project.
+    for (const f of [path.join(home, '.local/share/hazbox/ev.jsonl'), path.join(proj, '.git/ev.jsonl')]) {
+      const r = hz(['--events-file', f, 'true'], wt)
+      assert.equal(r.status, 2, `${f}: ${r.stderr}`)
+      assert.match(r.stderr, /where code in a box could write to it/)
+      assert.equal(fs.existsSync(f), false)
+    }
+  } finally { sh(proj, 'worktree', 'remove', '--force', wt) }
+  const target = path.join(tmp, 'events-target.txt'), link = path.join(tmp, 'events-link.jsonl')
+  fs.writeFileSync(target, 'keep')
+  fs.symlinkSync(target, link)
+  const r = hz(['--events-file', link, 'true'])
+  assert.equal(r.status, 2, r.stderr)
+  assert.match(r.stderr, /it is a symlink/)
+  assert.equal(fs.readFileSync(target, 'utf8'), 'keep')
+})
+
+test('--allow-only refuses to run where it can\'t be enforced', { timeout: 180e3, skip }, () => {
+  const info = path.join(home, '.local/share/hazbox/bwrap.json')
+  hz(['true'])
+  const saved = fs.readFileSync(info, 'utf8')
+  try {
+    fs.writeFileSync(info, JSON.stringify({ ...JSON.parse(saved), pasta: false, pastaError: '' }))
+    const r = hz(['--allow-only', 'example.com', 'sh', '-c', 'echo RAN'])
+    assert.equal(r.status, 2)
+    assert.match(r.stderr, /--allow-only needs pasta/)
+    assert.doesNotMatch(r.stdout, /RAN/)
+  } finally { fs.writeFileSync(info, saved) }
+})
+
+test('--offline --localhost tells the box and the events file which ports it has', { timeout: 180e3, skip: skip || (!hasPastaBin ? 'needs pasta (passt)' : false) }, () => {
+  const file = path.join(tmp, 'events-localhost.jsonl')
+  fs.rmSync(file, { force: true })
+  const r = hz(['--offline', '--localhost', '5999', '--events-file', file, 'node', '-e', 'console.log(process.env.HAZBOX_NET)'])
+  assert.equal(r.stdout.trim(), 'localhost', r.stderr)
+  const start = JSON.parse(fs.readFileSync(file, 'utf8').split('\n')[0])
+  assert.equal(start.network, 'localhost')
+  assert.deepEqual(start.localhost.map(Number), [5999])
+  assert.equal(hz(['--offline', 'node', '-e', 'console.log(process.env.HAZBOX_NET)']).stdout.trim(), 'none')
+})
+
+test('hazbox inside a box refuses even with HAZBOX unset, and the marker can\'t be removed', { timeout: 180e3, skip }, () => {
+  fs.writeFileSync(path.join(proj, '.probe/nested.mjs'), "delete process.env.HAZBOX\nconst { run } = await import('./src/run.mjs')\ntry { await run(['true']); console.log('RAN') } catch (e) { console.log('REFUSED', e.message) }\n")
+  const r = hz(['sh', '-c', `node ${path.join(proj, '.probe/nested.mjs')}; rm -f /run/hazbox-box 2>/dev/null && echo REMOVED; true`])
+  assert.match(r.stdout, /REFUSED this is already inside a hazbox box/, r.stderr)
+  assert.doesNotMatch(r.stdout, /RAN|REMOVED/)
 })

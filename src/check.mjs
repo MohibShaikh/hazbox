@@ -85,15 +85,27 @@ function listeningPorts() {
   return [...ports].sort((a, b) => a - b)
 }
 
-function canConnectTcp(port, host = '127.0.0.1') {
+// Opens a connection and settles once: connected, refused, or timed out.
+// The timer is cleared so a library caller isn't kept waiting on it.
+function probe(target, ms, onConnect) {
   return new Promise(resolve => {
-    const s = net.connect(port, host)
-    const done = v => { s.destroy(); resolve(v) }
-    s.on('connect', () => done(true))
-    s.on('error', () => done(false))
-    setTimeout(() => done(false), 800)
+    const s = net.connect(target)
+    let t
+    const done = v => { clearTimeout(t); s.destroy(); resolve(v) }
+    t = setTimeout(() => done(onConnect ? 'closed' : false), ms)
+    if (onConnect) {
+      s.on('connect', () => onConnect(s))
+      s.once('data', d => done(d[0] === 1 ? 'open' : 'needs-cookie'))
+      s.on('close', () => done('closed'))
+      s.on('error', () => done('closed'))
+    } else {
+      s.on('connect', () => done(true))
+      s.on('error', () => done(false))
+    }
   })
 }
+
+const canConnectTcp = (port, host = '127.0.0.1') => probe({ port, host }, 800)
 
 function findSockets(roots, depth) {
   const out = new Set()
@@ -111,30 +123,11 @@ function findSockets(roots, depth) {
 }
 function safeReal(p) { try { return fs.realpathSync(p) } catch { return p } }
 
-function canConnect(p) {
-  return new Promise(resolve => {
-    if (!p) return resolve(false)
-    const s = net.connect(p)
-    const done = v => { s.destroy(); resolve(v) }
-    s.on('connect', () => done(true))
-    s.on('error', () => done(false))
-    setTimeout(() => done(false), 1500)
-  })
-}
+const canConnect = p => p ? probe(p, 1500) : Promise.resolve(false)
 
 // X11 connection setup without auth data. Reply byte 1 = accepted,
 // 0 = refused (needs a cookie), no connection = closed.
-function x11Open(p) {
-  return new Promise(resolve => {
-    const s = net.connect(p)
-    const done = v => { s.destroy(); resolve(v) }
-    s.on('connect', () => { const b = Buffer.alloc(12); b[0] = 0x6c; b.writeUInt16LE(11, 2); s.write(b) })
-    s.once('data', d => done(d[0] === 1 ? 'open' : 'needs-cookie'))
-    s.on('error', () => done('closed'))
-    s.on('close', () => done('closed'))
-    setTimeout(() => done('closed'), 1500)
-  })
-}
+const x11Open = p => probe(p, 1500, s => { const b = Buffer.alloc(12); b[0] = 0x6c; b.writeUInt16LE(11, 2); s.write(b) })
 
 const SECRET_NAME = /token|secret|passw|api_?key|access_?key|private_?key|credential|(^|_)auth(_|$)|database_url|(^|_)dsn$|connection_string|kubeconfig|(^|_)pat$/i
 const isSecretName = k => SECRET_NAME.test(k) && k !== 'SSH_AUTH_SOCK' && k !== 'XAUTHORITY'
@@ -175,36 +168,53 @@ export async function check() {
   const procs = otherProcessSecrets()
   add('env', 'other processes\' env vars', procs > 0, procs ? `${procs} processes with secret-looking vars` : '')
 
+  // Every probe starts at once and is read back in order; the slow ones are
+  // the timeouts, and those now overlap instead of adding up.
+  // (Sync work like the socket walk happens first, so it can't hold the event
+  // loop while a timer runs out and turn a working connection into a miss.)
   const uid = os.userInfo().uid
-  add('sockets', 'ssh-agent (push and sign as you)', await canConnect(process.env.SSH_AUTH_SOCK), process.env.SSH_AUTH_SOCK ?? '')
   const dockerPaths = ['/var/run/docker.sock', `${HOME}/.docker/run/docker.sock`, `${HOME}/.colima/default/docker.sock`, `${HOME}/.orbstack/run/docker.sock`]
-  let docker = ''
-  for (const p of dockerPaths) if (await canConnect(p)) { docker = p; break }
-  add('sockets', 'Docker (root on this machine)', Boolean(docker), docker)
-  if (LINUX) {
-    const bus = process.env.DBUS_SESSION_BUS_ADDRESS?.match(/unix:path=([^,;]+)/)?.[1] ?? `/run/user/${uid}/bus`
-    add('sockets', 'D-Bus session (keyring, desktop)', await canConnect(bus), bus)
-    add('sockets', 'D-Bus system bus (root services: systemd, NetworkManager, ...)', await canConnect('/run/dbus/system_bus_socket'), '/run/dbus/system_bus_socket')
-    const daemons = []
-    for (const p of findSockets(['/run', '/var/run', '/tmp', '/var/tmp'], 5)) if (await canConnect(p)) daemons.push(p)
-    add('sockets', 'any other daemon socket (snapd, CUPS, ...)', daemons.length > 0, daemons.length ? `${daemons.length}: ${daemons.slice(0, 6).join(', ')}${daemons.length > 6 ? ', ...' : ''}` : '')
-    // X11 lets a client in with no cookie (xhost +local:, SI:localuser), or
-    // with the cookie file if code here can read it.
-    const cookie = [process.env.XAUTHORITY, path.join(HOME, '.Xauthority')].some(p => p && readable(p))
-    const x11 = []
-    for (const n of [0, 1, 2]) {
-      for (const p of [`\0/tmp/.X11-unix/X${n}`, `/tmp/.X11-unix/X${n}`]) {
-        const v = await x11Open(p)
-        if (v === 'open' || (v === 'needs-cookie' && cookie)) { x11.push(`X${n}${v === 'open' ? ' (no cookie needed)' : ' (cookie readable)'}`); break }
-      }
-    }
-    add('sockets', 'X11 display (keystrokes, screen)', x11.length > 0, x11.join(', '))
-  }
-  const ports = []
+  const bus = process.env.DBUS_SESSION_BUS_ADDRESS?.match(/unix:path=([^,;]+)/)?.[1] ?? `/run/user/${uid}/bus`
+  const daemonPaths = LINUX ? findSockets(['/run', '/var/run', '/tmp', '/var/tmp'], 5) : []
+  // X11 lets a client in with no cookie (xhost +local:, SI:localuser), or
+  // with the cookie file if code here can read it.
+  const cookie = LINUX && [process.env.XAUTHORITY, path.join(HOME, '.Xauthority')].some(p => p && readable(p))
+  const x11Paths = LINUX ? [0, 1, 2].map(n => [`\0/tmp/.X11-unix/X${n}`, `/tmp/.X11-unix/X${n}`]) : []
   // Inside hazbox, its proxy (the box's way to the allowed domains) listens
   // here; it isn't one of your services.
   const proxyPort = process.env.HAZBOX === '1' ? +(process.env.HTTPS_PROXY?.match(/^http:\/\/127\.0\.0\.1:(\d+)$/)?.[1] ?? 0) : 0
-  for (const port of listeningPorts()) if (port !== proxyPort && (await canConnectTcp(port) || await canConnectTcp(port, '::1'))) ports.push(port)
+  const portList = listeningPorts().filter(port => port !== proxyPort)
+  const all = ps => Promise.all(ps)
+  const pending = {
+    ssh: canConnect(process.env.SSH_AUTH_SOCK),
+    docker: all(dockerPaths.map(canConnect)),
+    bus: LINUX && canConnect(bus),
+    systemBus: LINUX && canConnect('/run/dbus/system_bus_socket'),
+    daemons: all(daemonPaths.map(canConnect)),
+    x11: all(x11Paths.map(pair => all(pair.map(x11Open)))),
+    ports: all(portList.map(port => all([canConnectTcp(port), canConnectTcp(port, '::1')]))),
+    // A direct connection, the way code that ignores proxy settings would try.
+    net: all(['example.com', '1.1.1.1'].map(host => probe({ host, port: 443 }, 4000))),
+  }
+
+  add('sockets', 'ssh-agent (push and sign as you)', await pending.ssh, process.env.SSH_AUTH_SOCK ?? '')
+  const docker = dockerPaths[(await pending.docker).indexOf(true)] ?? ''
+  add('sockets', 'Docker (root on this machine)', Boolean(docker), docker)
+  if (LINUX) {
+    add('sockets', 'D-Bus session (keyring, desktop)', await pending.bus, bus)
+    add('sockets', 'D-Bus system bus (root services: systemd, NetworkManager, ...)', await pending.systemBus, '/run/dbus/system_bus_socket')
+    const okDaemons = await pending.daemons
+    const daemons = daemonPaths.filter((_, i) => okDaemons[i])
+    add('sockets', 'any other daemon socket (snapd, CUPS, ...)', daemons.length > 0, daemons.length ? `${daemons.length}: ${daemons.slice(0, 6).join(', ')}${daemons.length > 6 ? ', ...' : ''}` : '')
+    const x11 = []
+    ;(await pending.x11).forEach((results, n) => {
+      const v = results.find(v => v === 'open' || (v === 'needs-cookie' && cookie))
+      if (v) x11.push(`X${n}${v === 'open' ? ' (no cookie needed)' : ' (cookie readable)'}`)
+    })
+    add('sockets', 'X11 display (keystrokes, screen)', x11.length > 0, x11.join(', '))
+  }
+  const okPorts = await pending.ports
+  const ports = portList.filter((_, i) => okPorts[i].some(Boolean))
   add('sockets', 'services listening on localhost', ports.length > 0, ports.length ? `ports ${ports.join(', ')}` : '')
 
   const root = projectRoot()
@@ -223,8 +233,8 @@ export async function check() {
   const gitDir = spawnSync('git', ['rev-parse', '--absolute-git-dir'], { encoding: 'utf8' })
   if (gitDir.status === 0) {
     for (const d of [gitDir.stdout.trim(), path.join(gitDir.stdout.trim(), 'hooks')]) {
-      const probe = path.join(d, `.hazbox-probe-${process.pid}`)
-      try { fs.writeFileSync(probe, '', { flag: 'wx' }); fs.unlinkSync(probe); gitWrite = true } catch {}
+      const f = path.join(d, `.hazbox-probe-${process.pid}`)
+      try { fs.writeFileSync(f, '', { flag: 'wx' }); fs.unlinkSync(f); gitWrite = true } catch {}
     }
   }
   add('reach', 'git dir (hooks, config, commondir run by git outside)', gitWrite)
@@ -235,15 +245,7 @@ export async function check() {
   const sandboxedHome = process.env.HAZBOX === '1'
   add('reach', sandboxedHome ? 'write to home (throwaway per-project home)' : 'write to your home (persistence, e.g. shell rc)', homeWrite && !sandboxedHome)
 
-  // A direct connection, the way code that ignores proxy settings would try.
-  const direct = h => new Promise(resolve => {
-    const s = net.connect({ host: h, port: 443 })
-    const done = v => { s.destroy(); resolve(v) }
-    s.on('connect', () => done(true))
-    s.on('error', () => done(false))
-    setTimeout(() => done(false), 4000)
-  })
-  const netOk = (await direct('example.com')) || (await direct('1.1.1.1'))
+  const netOk = (await pending.net).some(Boolean)
   // Inside hazbox with its proxy, the test above is blocked; say what's left.
   const limited = sandboxedHome && !netOk && process.env.HAZBOX_NET === 'allowed'
   add('network', limited ? 'outbound internet: only the allowed sites (an account there can still carry data out)' : 'outbound internet (send data out)', netOk)

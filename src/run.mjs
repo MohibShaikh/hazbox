@@ -13,6 +13,7 @@ import crypto from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
 import { seccompFilter } from './seccomp.mjs'
 import { allowList, startProxy, proxyEnv, blockReporter } from './proxy.mjs'
+import { openEvents } from './events.mjs'
 
 // Agents' own instructions and skills, mounted read-only when the command
 // is that agent, so it behaves as it does outside. Never their logins,
@@ -96,6 +97,12 @@ export function findProject(cwd, HOME, here = false) {
   // An empty folder has nothing to expose, so it can be the project as is
   // (scaffolders like create-vite start in one).
   if (!project && isEmptyDir(cwd)) project = cwd
+  // A git dir (or a folder in one) is never a project: the box would write
+  // the hooks and config that git outside runs.
+  for (let d = project; d && d !== '/'; d = path.dirname(d)) {
+    if (path.basename(d) === '.git' || (exists(path.join(d, 'HEAD')) && (exists(path.join(d, 'objects')) || exists(path.join(d, 'commondir')))))
+      throw new HazboxError(`refusing to expose ${project}: it is ${d === project ? '' : 'inside '}a git dir, whose hooks and config git runs outside the box. Run from the project folder instead.`)
+  }
   if (!project) {
     throw new HazboxError(`${cwd} doesn't look like a project (no git repo or project file such as package.json). Run from a project, or pass --here to use this folder.`)
   }
@@ -145,6 +152,9 @@ export function buildArgs({ cwd = process.cwd(), offline = false, extraEnv = [],
     // which points there). A read-only mount doesn't stop connect(), so
     // replace the whole tree and put back only what name lookups need.
     '--tmpfs', '/run',
+    // How a hazbox run inside the box knows it's inside one. A mount point,
+    // so code in the box can't remove it.
+    '--ro-bind', emptyFile, '/run/hazbox-box',
     '--bind', fakeTmp, '/tmp',
     '--tmpfs', '/var/tmp',
     '--tmpfs', '/home',
@@ -488,10 +498,14 @@ function hostBlocks(ip) {
 }
 
 export async function run(cmd, opts = {}) {
-  if (process.env.HAZBOX === '1') throw new HazboxError("this is already inside a hazbox box, and a box can't start another. Run the command directly. Nothing was run.")
+  // Not a security control (nesting fails anyway); a clear message.
+  if (process.env.HAZBOX === '1' || exists('/run/hazbox-box')) throw new HazboxError("this is already inside a hazbox box, and a box can't start another. Run the command directly. Nothing was run.")
+  if (opts.allowOnly && (opts.openNet || opts.offline)) throw new HazboxError(`--allow-only and ${opts.openNet ? '--open-net' : '--offline'} contradict each other; pick one. Nothing was run.`)
+  if (opts.eventsFile) checkEventsFile(opts)
   if (opts.eventsFile) {
-    const p = findProject(opts.cwd ?? process.cwd(), os.homedir(), opts.here)
-    if (within(real(path.dirname(opts.eventsFile)) || path.dirname(opts.eventsFile), p)) throw new HazboxError(`--events-file ${opts.eventsFile} is inside the project, where code in the box could write to it. Put it outside. Nothing was run.`)
+    try { opts.emit = openEvents(opts.eventsFile) } catch (e) {
+      throw new EventsFileError(`can't use --events-file ${opts.eventsFile}: ${e.code === 'ELOOP' ? 'it is a symlink' : e.code ? e.message : 'it is not a plain file'}. Nothing was run.`)
+    }
   }
   if (MAC) return (await import('./mac.mjs')).runMac(cmd, opts)
   if (process.platform !== 'linux') throw new HazboxError(`hazbox run supports Linux and macOS; this is ${process.platform}. Nothing was run.`)
@@ -502,6 +516,7 @@ export async function run(cmd, opts = {}) {
   // pasta also for --offline --localhost: a network with no routes, only
   // the ports passed through.
   const pasta = (!opts.offline || opts.localhost?.length) && info.pasta ? findBin('pasta') : null
+  if (opts.allowOnly && !pasta) throw new HazboxError(`--allow-only needs pasta (the passt package) to be enforced, which ${findBin('pasta') ? "can't start here; `hazbox check` shows the fix" : 'is not installed'}. Nothing was run.`)
   if (opts.offline && opts.localhost?.length && !pasta) throw new HazboxError(`--offline with --localhost needs pasta (the passt package), which ${findBin('pasta') ? "can't start here; `hazbox check` shows the fix" : 'is not installed'}. Nothing was run.`)
   // No passt: say so once. passt installed but failing: say so every run
   // (the full fix the first time, and always in `hazbox check`).
@@ -527,8 +542,8 @@ export async function run(cmd, opts = {}) {
     if (!pasta) console.error(`hazbox: without pasta, the box's network can't be limited to the allowed sites; only programs that use the proxy settings are. ${info.pastaError ? '`hazbox check` shows how to fix pasta here.' : NO_PASST.split('\n')[1] ?? ''}`)
   }
   // Which network the box has, for `hazbox check` inside.
-  boxEnv.HAZBOX_NET = opts.offline ? 'none' : !proxy ? 'open' : pasta ? 'allowed' : 'unenforced'
-  opts.emit?.({ event: 'start', project: projectDir, network: boxEnv.HAZBOX_NET, pid: process.pid })
+  boxEnv.HAZBOX_NET = opts.offline ? (opts.localhost?.length ? 'localhost' : 'none') : !proxy ? 'open' : pasta ? 'allowed' : 'unenforced'
+  opts.emit?.({ event: 'start', project: projectDir, network: boxEnv.HAZBOX_NET, ...(opts.localhost?.length ? { localhost: opts.localhost } : {}), pid: process.pid })
 
   // fd 3: the seccomp filter, which bwrap reads before running cmd.
   // Every other fd this process inherited (from a terminal multiplexer, an
@@ -602,8 +617,9 @@ shift; exec "$@"`, 'sh', statBin, awk, ...pins, '--', ...cmd]
       // the gateway address, so that one route stays.
       const lock = proxy || opts.offline ? `gw=$(${ip} -4 route show default | sed -n 's/.* via \\([0-9.]*\\) dev \\([^ ]*\\).*/\\1 \\2/p' | head -1)
 ${ip} route flush table main || { echo "hazbox: couldn't take the box's network routes away, so nothing was run." >&2; exit 125; }
-${info.pastaFeat.hostLo ? '' : `[ -z "$gw" ] || ${ip} route add \${gw%% *} dev \${gw##* } || exit 125`}` : ''
-      argv = [...pastaArgs(info.pastaFeat, [...(opts.localhost ?? []), ...(proxy ? [proxy.port] : [])]), '--', '/bin/sh', '-c', `f=$1; w=$2; shift 2
+${info.pastaFeat.hostLo || opts.offline ? '' : `[ -z "$gw" ] || ${ip} route add \${gw%% *} dev \${gw##* } || exit 125`}` : ''
+      // --offline: nothing forwarded in either direction but the --localhost ports.
+      argv = [...pastaArgs(info.pastaFeat, [...(opts.localhost ?? []), ...(proxy ? [proxy.port] : [])], opts.offline ? 'none' : 'auto'), '--', '/bin/sh', '-c', `f=$1; w=$2; shift 2
 ${blocks.length ? `printf 'route add unreachable %s\\n' ${blocks.join(' ')} | ${ip} -batch - || { echo "hazbox: couldn't make this machine's other addresses unreachable, so nothing was run." >&2; exit 125; }` : ''}
 ${lock}
 (${findBin('cat')} "$w" >/dev/null; kill -KILL -1) 2>/dev/null &
@@ -803,6 +819,21 @@ function probePasta(pastaBin, bwrap) {
 }
 
 const NO_PASST = 'Code in the box can reach services listening on your localhost (databases, dev tools, local AI proxies).\nInstall passt to close that: sudo apt install passt   (dnf/pacman: passt)'
+// The events file must be somewhere no box can write: not the project, not
+// hazbox's state (box homes live there), not a git dir --git-write opens.
+class EventsFileError extends HazboxError {}
+export { EventsFileError }
+function checkEventsFile(opts) {
+  const p = findProject(opts.cwd ?? process.cwd(), os.homedir(), opts.here)
+  const dir = real(path.dirname(opts.eventsFile)) || path.dirname(opts.eventsFile)
+  const where = path.join(dir, path.basename(opts.eventsFile))
+  let gitDirsHere = []
+  try { gitDirsHere = gitDirs(p)?.dirs ?? [] } catch {}
+  const writable = [p, real(dataDir()) || dataDir(), ...gitDirsHere]
+  const hit = writable.find(w => within(where, w))
+  if (hit) throw new EventsFileError(`--events-file ${opts.eventsFile} is in ${hit}, where code in a box could write to it. Put it somewhere else. Nothing was run.`)
+}
+
 // Whether the box's network is limited to the allowed sites here (macOS
 // always; Linux when pasta works).
 export function netLimitEnforced() {
@@ -814,7 +845,10 @@ export function netLimitEnforced() {
 export function networkAdvice() {
   const pastaBin = findBin('pasta')
   if (!pastaBin) return NO_PASST
-  const { pasta, pastaError } = probePasta(pastaBin, findBwrap() ?? 'bwrap')
+  // The same cached answer a run uses (a cached failure is checked again).
+  let r
+  try { const b = findBwrap(); if (b) r = bwrapInfo(b) } catch {}
+  const { pasta, pastaError } = r ?? probePasta(pastaBin, findBwrap() ?? 'bwrap')
   if (pasta) return ''
   return `pasta is installed but can't start here (${pastaError}), so code in the box can reach services on your localhost.${/uid_map|namespace/i.test(pastaError) ? userNsHint('pasta', `${pastaBin}{,.avx2}`) : ''}`
 }

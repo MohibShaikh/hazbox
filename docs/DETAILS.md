@@ -104,8 +104,8 @@ Things to know:
 
 For an orchestrator:
 
-- **`--events-file FILE`** appends what hazbox does to FILE, one JSON object per line, separate from the worker's own output: `start` (project, network mode), `blocked` (host, port, reason), `error` (hazbox refused to run; nothing ran) and `exit` (the command's exit code). Each line has a `time`. FILE must be outside the project, where code in the box can't write to it.
-- **`--allow-only a.com,b.com`** gives a worker exactly those sites instead of the default list plus them.
+- **`--events-file FILE`** appends what hazbox does to FILE, one JSON object per line, separate from the worker's own output: `start` (project; network `allowed`, `unenforced`, `open`, `none`, or `localhost` with the ports), `blocked` (host, port, reason; each site once, then `more: true` past 50), `error` (hazbox refused to run; nothing ran) and `exit` (the command's exit code). Each line has a `time`. FILE must be a plain file, not a symlink, and somewhere no box can write: not the project, not hazbox's state, not a git dir.
+- **`--allow-only a.com,b.com`** gives a worker exactly those sites instead of the default list plus them. It refuses to run where the limit can't be enforced (Linux without a working passt), and together with `--open-net` or `--offline`.
 - **`--offline --localhost 7000`** gives a worker no internet, only that port on your localhost, such as the orchestrator's own API (Linux needs pasta for this).
 - **`hazbox check --json`** exits 1 if anything is exposed and 0 if nothing is.
 

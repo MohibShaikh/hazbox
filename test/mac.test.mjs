@@ -305,6 +305,7 @@ test('--offline --localhost reaches only that port; --allow-only and --events-fi
   const port = s.address().port
   assert.match(hz(['--offline', '--localhost', String(port), 'node', '-e', connectJs({ port, host: '127.0.0.1' })]).stdout, /CONNECTED/)
   assert.match(hz(['--offline', '--localhost', String(port), 'node', '-e', connectJs({ port: 443, host: '1.1.1.1' })]).stdout, /BLOCKED/)
+  assert.equal(hz(['--offline', '--localhost', String(port), 'node', '-e', 'console.log(process.env.HAZBOX_NET)']).stdout.trim(), 'localhost')
   if (process.env.HAZBOX_NO_NET) return
   const code = (...a) => hz([...a.slice(0, -1), 'curl', '-sS', '-m', '15', '-o', '/dev/null', '-w', '%{http_code}', a.at(-1)]).stdout
   assert.notEqual(code('--allow-only', 'example.com', 'https://registry.npmjs.org/is-number'), '200')

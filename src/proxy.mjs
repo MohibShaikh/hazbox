@@ -170,12 +170,12 @@ export function proxyEnv(port, bins = [], nodeOptions = '') {
 export function blockReporter(emit = () => {}) {
   const seen = new Set()
   return (host, port, why) => {
-    emit({ event: 'blocked', host, port, reason: why })
     const key = `${host}:${port}`
     if (seen.has(key)) return
-    // Past 50 sites, say so once and stop printing.
-    if (seen.size >= 50) { if (seen.size === 50) { seen.add(''); process.stderr.write('hazbox: blocked more than 50 sites; not listing more.\n') } return }
+    // Past 50 sites, say so once and stop printing and logging.
+    if (seen.size >= 50) { if (seen.size === 50) { seen.add(''); process.stderr.write('hazbox: blocked more than 50 sites; not listing more.\n'); emit({ event: 'blocked', more: true }) } return }
     seen.add(key)
+    emit({ event: 'blocked', host, port, reason: why })
     const hint = why.includes('allowed list') ? ` To allow it: hazbox --allow ${host} <command>, or add it to ~/.config/hazbox/allow.` : ''
     process.stderr.write(`hazbox: blocked a connection to ${host}:${port}: ${why}.${hint}\n`)
   }
