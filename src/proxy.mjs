@@ -115,8 +115,9 @@ export function startProxy({ allow, onBlock = () => {} }) {
   server.on('connect', async (req, sock, head) => {
     sock.on('error', () => {})
     const m = req.url.match(/^\[?([^\]]+?)\]?:(\d+)$/)
-    // Not host:port at all: a malformed request, not a site to report.
-    if (!m) { sock.end('HTTP/1.1 400 Bad Request\r\n\r\n'); return }
+    // Not host:port with a real host name or IP: a malformed request, not a
+    // site to report (and nothing to paste into a suggested command).
+    if (!m || !(net.isIP(m[1]) || /^(?=.{1,253}$)[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.?$/i.test(m[1]))) { sock.end('HTTP/1.1 400 Bad Request\r\n\r\n'); return }
     const host = m[1], port = +m[2]
     const why = check(host, port)
     if (why) return deny(sock, host ?? req.url, port, why)

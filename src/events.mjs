@@ -21,6 +21,19 @@ export function openEvents(file) {
 }
 
 // Every line says when and which hazbox run, so runs can share one stream.
+// Written whole: a short write continues, and a full non-blocking pipe is
+// retried for up to 2 s before the line is given up.
+const pause = new Int32Array(new SharedArrayBuffer(4))
 export function eventWriter(fd) {
-  return ev => { try { fs.writeSync(fd, JSON.stringify({ time: new Date().toISOString(), pid: process.pid, ...ev }) + '\n') } catch {} }
+  return ev => {
+    const buf = Buffer.from(JSON.stringify({ time: new Date().toISOString(), pid: process.pid, ...ev }) + '\n')
+    let off = 0, waited = 0
+    while (off < buf.length) {
+      try { off += fs.writeSync(fd, buf, off) } catch (e) {
+        if (e.code !== 'EAGAIN' || waited >= 2000) return
+        Atomics.wait(pause, 0, 0, 10)
+        waited += 10
+      }
+    }
+  }
 }

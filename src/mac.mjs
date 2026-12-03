@@ -21,7 +21,7 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { allowList, startProxy, proxyEnv, blockReporter } from './proxy.mjs'
 import {
-  HazboxError, ENV_ALLOW, TOOL_DIRS, gitIdentity, findProject, noteProject, dataDir, stateDir, ownDir, gitDirs, findGit, within, readTrim,
+  HazboxError, ENV_ALLOW, TOOL_DIRS, gitIdentity, findProject, noteProject, holds, dataDir, stateDir, ownDir, gitDirs, findGit, within, readTrim,
 } from './run.mjs'
 
 const SANDBOX_EXEC = '/usr/bin/sandbox-exec'
@@ -114,7 +114,7 @@ export async function runMac(cmd, opts = {}) {
   const project = findProject(opts.cwd ?? process.cwd(), HOME, opts.here)
   noteProject(project, opts)
   const data = fs.realpathSync.native(ownDir(dataDir()))
-  if (within(data, project) || within(project, data)) throw new HazboxError(`refusing to run: hazbox keeps its state in ${data}, which overlaps the project ${project}`)
+  if (holds(data, project) || holds(project, data)) throw new HazboxError(`refusing to run: hazbox keeps its state in ${data}, which overlaps the project ${project}`)
   const state = fs.realpathSync.native(ownDir(stateDir(project)))
   const fakeHome = ownDir(path.join(state, 'home'))
   const fakeTmp = ownDir(path.join(state, 'tmp'))

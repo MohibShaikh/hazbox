@@ -122,3 +122,13 @@ test('CLI: --allow with --allow-only is refused; x checks nesting and --allow-on
   assert.equal(only.status, 2)
   assert.match(only.stderr, /registry\.npmjs\.org|needs pasta/)
 })
+
+test('a CONNECT to something that is not a host name or IP gets a 400 and is not reported', async () => {
+  const blocked = []
+  const p = await startProxy({ allow: ['example.com'], onBlock: (...a) => blocked.push(a) })
+  try {
+    for (const t of ['$(whoami).com:443', 'foo;id:443', `${'a'.repeat(300)}.com:443`]) assert.match(await connect(p.port, t), /400/, t)
+    assert.match(await connect(p.port, 'not-allowed.example:443'), /403/)
+    assert.equal(blocked.length, 1)
+  } finally { p.close() }
+})

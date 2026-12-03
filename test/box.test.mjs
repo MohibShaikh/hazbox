@@ -1032,6 +1032,11 @@ test('--events-fd writes to the fd it is given; the box never gets that fd', { t
   assert.deepEqual(ev.map(e => e.event), ['start', 'exit'])
   assert.equal(ev.at(-1).code, 3)
   assert.ok(!ev.some(e => e.forged))
+  // A shell pipe (bash leaves a second copy of its write end open) is fine.
+  const piped = path.join(tmp, 'events-pipe.jsonl')
+  const b = spawnSync('bash', ['-c', `"$0" "$1" --events-fd 3 sh -c 'exit 4' 3> >(cat > "$2"); s=$?; sleep 0.3; exit $s`, process.execPath, BIN, piped], { cwd: proj, env, encoding: 'utf8' })
+  assert.equal(b.status, 4, b.stderr)
+  assert.deepEqual(fs.readFileSync(piped, 'utf8').trim().split('\n').map(l => JSON.parse(l).event), ['start', 'exit'])
   assert.equal(hz(['--events-fd', '200', 'true']).status, 2)
   assert.equal(hz(['--events-fd', '2', 'true']).status, 2)
 })
@@ -1139,4 +1144,36 @@ test('a credential folder that links into a project, or a toolchain folder, is n
       assert.doesNotMatch(r.stdout, /RAN/)
     }
   } finally { fs.rmSync(kube, { force: true }); fs.rmSync(dots, { recursive: true, force: true }) }
+})
+
+test('--events-fd refuses fds hazbox did not get from you, and read-only ones', { timeout: 120e3, skip }, () => {
+  // With only stdio passed, every fd from 3 up is either closed or Node's own.
+  for (let n = 3; n <= 24; n++) {
+    const r = hz(['--events-fd', String(n), 'sh', '-c', 'echo RAN'])
+    assert.equal(r.status, 2, `fd ${n}: ${r.status} ${r.signal ?? ''} ${r.stderr}`)
+    assert.doesNotMatch(r.stdout, /RAN/)
+  }
+  const file = path.join(tmp, 'events-ro.jsonl')
+  fs.writeFileSync(file, '')
+  const fd = fs.openSync(file, 'r')
+  try {
+    const r = spawnSync(process.execPath, [BIN, '--events-fd', '3', 'true'], { cwd: proj, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe', fd] })
+    assert.equal(r.status, 2)
+    assert.match(r.stderr, /isn't open for writing/)
+  } finally { fs.closeSync(fd) }
+})
+
+test('--events-id refuses when hazbox state sits behind a symlink', { timeout: 60e3, skip }, () => {
+  const h2 = path.join(tmp, 'home-linked-share')
+  const target = path.join(proj, 'share-target')
+  fs.mkdirSync(path.join(h2, '.local'), { recursive: true })
+  fs.mkdirSync(target, { recursive: true })
+  fs.rmSync(path.join(h2, '.local/share'), { force: true })
+  fs.symlinkSync(target, path.join(h2, '.local/share'))
+  try {
+    const r = hz(['--events-id', 'w1', 'true'], proj, { HOME: h2 })
+    assert.equal(r.status, 2, r.stderr)
+    assert.match(r.stderr, /symlink/)
+    assert.deepEqual(fs.readdirSync(target), [])
+  } finally { fs.rmSync(h2, { recursive: true, force: true }); fs.rmSync(target, { recursive: true, force: true }) }
 })

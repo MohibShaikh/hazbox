@@ -22,7 +22,8 @@ Run options (before the command):
   --allow-only DOMAIN  allow only these domains, instead of the defaults plus them (repeatable, or a,b)
   --open-net         let the box reach the whole internet, not only the allowed domains
   --events-fd N      write what hazbox does (start, blocked sites, errors, exit) to open fd N as
-                     JSON lines, apart from the command's output: hazbox --events-fd 3 ... 3>ev.jsonl
+                     JSON lines, apart from the command's output: hazbox --events-fd 3 ... 3>~/ev.jsonl
+                     (a file outside the project, or a pipe from your orchestrator)
   --events-id NAME   the same, to ~/.local/share/hazbox/events/NAME.jsonl
   --git-write        allow git commits inside (hooks and config stay read-only)
   --here             use exactly this folder as the project, even inside a bigger one

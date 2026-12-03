@@ -27,14 +27,17 @@ export async function card(spec) {
   const name = at > 0 ? spec.slice(0, at) : spec
   const want = at > 0 ? spec.slice(at + 1) : 'latest'
   // The download count doesn't depend on the registry document; fetch both
-  // at once, and drop it if the registry lookup fails.
+  // at once. Once the document is in, the count gets 5 s more; it is dropped
+  // (shown as ?) after that, or if the registry lookup fails.
   const stop = new AbortController()
-  // Long enough to outlast a slow registry document, since both start together.
-  const timer = setTimeout(() => stop.abort(), 30000)
-  timer.unref()
-  const downloads = fetch(`https://api.npmjs.org/downloads/point/last-week/${name}`, { signal: stop.signal })
-    .then(r => r.json()).catch(() => ({})).finally(() => clearTimeout(timer))
-  try { return await cardFrom(name, want, downloads) } catch (e) { stop.abort(); throw e }
+  const fetched = fetch(`https://api.npmjs.org/downloads/point/last-week/${name}`, { signal: stop.signal })
+    .then(r => r.json()).catch(() => ({}))
+  const downloads = () => new Promise(resolve => {
+    const t = setTimeout(() => resolve({}), 5000)
+    t.unref()
+    fetched.then(v => { clearTimeout(t); resolve(v) })
+  })
+  try { return await cardFrom(name, want, downloads) } finally { stop.abort() }
 }
 
 async function cardFrom(name, want, downloads) {
@@ -49,7 +52,7 @@ async function cardFrom(name, want, downloads) {
   const ordered = Object.keys(doc.versions).filter(k => doc.time?.[k]).sort((a, b) => new Date(doc.time[a]) - new Date(doc.time[b]))
   const prev = doc.versions[ordered[ordered.indexOf(version) - 1]]
   const scripts = ['preinstall', 'install', 'postinstall'].filter(s => v.scripts?.[s])
-  const dl = await downloads
+  const dl = await downloads()
 
   const c = {
     package: name, version,

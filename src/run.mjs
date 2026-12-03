@@ -98,7 +98,7 @@ function identChain(p) {
   return ids
 }
 // Whether `inner`, wherever it really is, is `outer` or inside it.
-function holds(outer, inner) {
+export function holds(outer, inner) {
   const o = ident(outer), r = real(inner)
   return !!o && !!r && identChain(r).has(o)
 }
@@ -134,7 +134,8 @@ export function findProject(cwd, HOME, here = false) {
   const shared = ['/tmp', '/var/tmp', '/dev/shm', '/private/tmp', '/private/var/tmp', '/Users/Shared', tmp, ...(MAC && tmp ? [path.dirname(tmp)] : [])]
   if (shared.some(d => same(d, project))) throw new HazboxError(`refusing to expose ${project}: it's shared by every program on this machine. Make a folder inside it.`)
   // macOS per-user temp roots: /private/var/folders/xx/<id>/{T,C,0}.
-  if (MAC && within(project, '/private/var/folders') && path.relative('/private/var/folders', project).split(path.sep).length <= 3) throw new HazboxError(`refusing to expose ${project}: it's a temp folder other programs of yours use. Make a folder inside it.`)
+  const folders = ident('/private/var/folders')
+  if (MAC && folders && [project, path.dirname(project), path.dirname(path.dirname(project))].some(d => ident(path.dirname(d)) === folders)) throw new HazboxError(`refusing to expose ${project}: it's a temp folder other programs of yours use. Make a folder inside it.`)
   // Where drives get mounted: a drive plugged in later would land inside.
   if (['/mnt', '/media', '/Volumes', path.join('/media', os.userInfo().username)].some(d => same(d, project))) throw new HazboxError(`refusing to expose ${project}: drives get mounted there. Use a folder on the drive instead.`)
   if (same(project, '/') || holds(project, home)) throw new HazboxError(`refusing to expose ${project}: it contains your home directory`)
@@ -162,7 +163,7 @@ export function buildArgs({ cwd = process.cwd(), offline = false, extraEnv = [],
   // compile cache lives in /tmp). Per project, so one project can't plant
   // files another project's runs will load.
   const data = real(ownDir(dataDir()))
-  if (within(data, project) || within(project, data)) throw new HazboxError(`refusing to run: hazbox keeps its state in ${data}, which overlaps the project ${project}`)
+  if (holds(data, project) || holds(project, data)) throw new HazboxError(`refusing to run: hazbox keeps its state in ${data}, which overlaps the project ${project}`)
   const state = ownDir(stateDir(project))
   const fakeHome = ownDir(path.join(state, 'home'))
   const fakeTmp = ownDir(path.join(state, 'tmp'))
@@ -865,6 +866,7 @@ export function preflight(opts) {
   checkOptions(opts)
   const needs = opts.allowOnly ? '--allow-only' : opts.offline && opts.localhost?.length ? '--offline with --localhost' : ''
   const bwrap = !MAC && process.platform === 'linux' && needs ? findBwrap() : null
+  if (needs && !MAC && process.platform === 'linux' && !bwrap) throw new HazboxError('bubblewrap is not installed. Install it with your package manager (e.g. sudo apt install bubblewrap). Nothing was run.')
   // bwrapInfo throws bwrap's own error (and its fix) if bwrap can't start.
   if (bwrap && !bwrapInfo(bwrap).pasta) throw new HazboxError(`${needs} needs pasta (the passt package), which ${findBin('pasta') ? "can't start here; `hazbox check` shows the fix" : 'is not installed'}. Nothing was run.`)
 }
@@ -877,16 +879,37 @@ export function openEventsFor(opts) {
     const n = opts.eventsFd
     let st
     try { st = fs.fstatSync(n) } catch { throw new HazboxError(`--events-fd ${n} isn't open. Nothing was run.`) }
-    // A file, pipe, socket or device, not one of Node's own event-loop
-    // handles (anonymous inodes on Linux). Either way the box never gets it:
-    // Node opens every fd it inherits close-on-exec.
-    let anon = false
-    try { anon = fs.readlinkSync(`/proc/self/fd/${n}`).startsWith('anon_inode:') } catch {}
-    if (anon || !(st.isFile() || st.isFIFO() || st.isSocket() || st.isCharacterDevice())) throw new HazboxError(`--events-fd ${n} isn't a file or pipe you opened for hazbox. Nothing was run.`)
+    // Not one of Node's own fds: its event-loop handles (anonymous inodes)
+    // and internal pipes, whose read end is also open in this process. A
+    // pipe you hand over is read elsewhere (a shell may leave a second copy
+    // of its write end here). Linux can tell; the box never gets the fd
+    // either way, see the fd map in run().
+    let link = ''
+    try { link = fs.readlinkSync(`/proc/self/fd/${n}`) } catch {}
+    let internal = link.startsWith('anon_inode:')
+    if (link.startsWith('pipe:')) {
+      const readEnd = m => {
+        try { return +m !== n && fs.readlinkSync(`/proc/self/fd/${m}`) === link && (parseInt(readTrim(`/proc/self/fdinfo/${m}`).match(/^flags:\s+([0-7]+)/m)?.[1] ?? '1', 8) & 3) === 0 } catch { return false }
+      }
+      try { internal = fs.readdirSync('/proc/self/fd').some(readEnd) } catch {}
+    }
+    // Files, pipes and sockets; not a device (Node holds /dev/null open too).
+    if (internal || !(st.isFile() || st.isFIFO() || st.isSocket())) throw new HazboxError(`--events-fd ${n} isn't a file or pipe you opened for hazbox. Nothing was run.`)
+    // Open for writing: a 0-byte write fails at once on a read-only fd.
+    try { fs.writeSync(n, Buffer.alloc(0)) } catch (e) { if (e.code !== 'EAGAIN') throw new HazboxError(`--events-fd ${n} isn't open for writing. Nothing was run.`) }
     return eventWriter(n)
   }
   if (!opts.eventsId) return undefined
   const file = eventsPath(opts.eventsId)
+  // Every folder from your home down to the events folder must be a real
+  // folder: a symlinked ~/.local/share would put the log wherever it points.
+  const home = real(os.homedir()) || os.homedir()
+  for (let d = path.join(home, path.relative(os.homedir(), path.dirname(file))); d !== home && d.startsWith(home); d = path.dirname(d)) {
+    let st
+    try { st = fs.lstatSync(d) } catch { continue }
+    if (!st.isDirectory()) throw new HazboxError(`can't use --events-id: ${d} is ${st.isSymbolicLink() ? 'a symlink' : 'not a folder'}, and hazbox keeps its state below it. Nothing was run.`)
+  }
+  ownDir(dataDir())
   ownDir(path.dirname(file))
   try { return openEvents(file) } catch (e) { throw new HazboxError(`can't use --events-id ${opts.eventsId} (${file}): ${e.code === 'ELOOP' ? 'it is a symlink' : e.message}. Nothing was run.`) }
 }
