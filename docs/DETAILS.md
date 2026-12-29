@@ -15,6 +15,7 @@ Every row is backed by a test in `test/box.test.mjs`, which plants fake secrets 
 | SSH keys, npm, GitHub, cloud, Docker, Cargo and PyPI credentials, GPG, Claude and Codex logins, browser profiles, Slack, Discord, keyrings | hidden. Your home is replaced by an empty per-project home |
 | ssh-agent, Docker, D-Bus (session and system), and every other unix socket under `/run`, `/tmp`, `/var/tmp` and `/dev/shm` | absent, with or without `--offline` |
 | services listening on your localhost (databases, dev tools, local AI proxies), abstract unix sockets, this machine's other addresses, and containers or anything else on its other networks (Docker bridges, VPNs) | unreachable when `passt` is installed: the box gets its own network from pasta. `--localhost 5432` lets one port through. Without passt, hazbox says so once. If passt is installed but can't start, hazbox warns on every run and `hazbox check` shows the fix |
+| other sites, through a tunnel to an allowed one | refused when the TLS handshake names a different site, names none, or hides it. On port 80 the `Host` header is always the allowed site's. See Limits for what this can't catch |
 | secret env vars | removed. Only a short allowlist passes, plus anything you add with `--env NAME`. Values you pass are never put on a command line, where other users on the machine could read them |
 | other processes and their env, including the sandbox helper's own | invisible (separate PID namespace, helper starts with an empty env) |
 | open files and sockets the calling program left open (editors, agents, terminal multiplexers, CI runners) | replaced with `/dev/null` before the command starts. stdin, stdout and stderr pass through as they are |
@@ -37,27 +38,27 @@ Every row is backed by a test in `test/box.test.mjs`, which plants fake secrets 
 
 ## Compared with other sandboxes
 
-Measured with `scripts/compare.sh` on Ubuntu 26.04, kernel 7.0: the first two rows on 2026-12-02, nono and srt on 2026-12-01. Run it on your machine to check.
+Measured with `scripts/compare.sh` on Ubuntu 26.04, kernel 7.0, on 2026-12-29. Run it on your machine to check.
 
 | | exposed |
 |---|---|
 | no sandbox | 29 |
-| **hazbox 1.1.0** | **0** (the network reaches only the allowed sites) |
-| nono 0.82.0, `run --allow . --read <node>` | 6: secret env vars, ssh-agent, Docker, D-Bus session, D-Bus system bus, network |
-| srt 0.0.83 (Anthropic sandbox-runtime), default settings | did not start. Ubuntu's AppArmor user-namespace restriction blocks its seccomp helper |
+| **hazbox** (the version after 1.2.1) | **0** (the network reaches only the allowed sites) |
+| nono 0.84.0, `run --allow . --read <node>` | 7: secret env vars, ssh-agent, Docker, D-Bus session, D-Bus system bus, localhost services, network |
+| srt 0.0.84 (Anthropic sandbox-runtime), default settings | did not start here, so this says nothing about what it blocks. Ubuntu's AppArmor user-namespace restriction blocks its seccomp helper |
 
-nono also needed `--read` for an fnm-installed Node before it would start. I confirmed nono's gaps with real calls: the Docker API answered, `ssh-add -l` listed the keys, and the token was in the environment.
+nono has flags and profiles that close some of these; the row shows what you get without them. nono starts faster: a command that does nothing took 78 ms in it, 102 ms with `--allow-domain`, and 162 ms in hazbox (medians of 24 runs, same day). It also needed `--read` for an fnm-installed Node before it would start. I confirmed the gaps of nono 0.82.0 with real calls on 2026-12-01: the Docker API answered, `ssh-add -l` listed the keys, and the token was in the environment.
 
 ## Speed
 
-hazbox adds a fixed cost to each command: about 0.15 to 0.2 s on my laptop, of which roughly 60 to 80 ms is pasta setting up the box's network. On anything that runs longer than a few seconds it's noise.
+hazbox adds a fixed cost to each command: about 0.16 s on my laptop, of which roughly 50 ms is pasta setting up the box's network and 25 ms is Node starting. On anything that runs longer than a few seconds it's noise.
 
-Measured with `scripts/bench.mjs` (median of alternating bare and boxed runs) on a laptop with an i7-8650U in its balanced power profile, Ubuntu 26.04, Node 22.17.1, bwrap 0.11.1, passt 2026-01-20, 2026-12-01. The laptop was busy with other work (load average about 3.5); I expect a quiet machine to do better, but that is a guess:
+Measured with `scripts/bench.mjs` (median of alternating bare and boxed runs) on a laptop with an i7-8650U in its balanced power profile, Ubuntu 26.04, Node 22.17.1, bwrap 0.11.1, passt 2026-01-20. The first two rows are from 2026-12-29, the build from 2026-12-01 with an older, slower hazbox:
 
 | command | bare | hazbox |
 |---|---|---|
-| `node -e 0` | 41 ms | 241 ms |
-| `npm --version` | 190 ms | 348 ms |
+| `node -e 0` | 30 ms | 190 ms |
+| `npm --version` | 107 ms | 274 ms |
 | `npm run build` (new Vite + React app) | 1.08 s | 1.16 s |
 
 The first install in a project takes as long as it does without hazbox. The box reads your npm cache through an overlay, and anything it writes goes to a separate layer for that project, so your cache and other projects never see it. Three rounds of `npm ci` in a fresh project took 17.1 to 17.6 s boxed and 17.4 to 19.5 s bare. Without the overlay the first install took 58 s, because the box started with an empty cache. The overlay needs bwrap 0.10 or newer. Ubuntu 22.04 and 24.04 ship older versions, so there the first install in each project downloads everything once.
@@ -115,7 +116,9 @@ Read these before you trust it.
 
 - **Programs installed as snaps don't run in the box** (Antigravity's `agy` on Ubuntu, for one). A snap starts through `snap-confine`, which needs root and the snap daemon, and the box allows neither. Install the tool another way if the vendor offers one.
 - **The folder you run hazbox in is the grant.** hazbox boxes it, or the project it's in (and says so when that isn't the folder itself), and the box gets everything that folder holds. A handful of folders are refused outright (see the table), but no list can know every place your secrets live. If `~/.ssh/id_ed25519` or `~/.bashrc` is a symlink to a file in your dotfiles repo, boxing that repo gives the box that key and that rc file. Box projects, not folders that hold your configuration.
-- **Allowed sites can still carry data out.** The default list holds sites that accept uploads: code with its own npm or GitHub account could publish or push the project's files, `.env` included, there. It can't reach a server of its own. Every `--allow` widens this, and `--open-net` removes it.
+- **Allowed sites can still carry data out.** The default list holds sites that accept uploads: code with its own npm or GitHub account could publish or push the project's files, `.env` included, there. Every `--allow` widens this, and `--open-net` removes it.
+- **Some allowed sites can be used to reach other sites on the same CDN.** hazbox's proxy checks the name a tunnel is opened for and the site name in the TLS handshake inside it. It can't see the `Host` header, which is encrypted, and some CDNs go by that one. I asked each default site for another customer's site this way on 2026-12-29. Sites on Fastly (`pypi.org`, `files.pythonhosted.org`, `crates.io` and its subdomains, `static.rust-lang.org`, `rubygems.org`, `raw.githubusercontent.com`) and Google (`proxy.golang.org`, `sum.golang.org`, the font hosts, `generativelanguage.googleapis.com`) served it. Every Cloudflare-hosted site I tried refused with a 403, `registry.npmjs.org`, `registry.yarnpkg.com`, `api.anthropic.com` and `api.openai.com` among them. So `--allow-only registry.npmjs.org` closes this for an npm install, and `--offline` closes it for everything.
+- **TLS that hides the site name is refused.** With Encrypted Client Hello the proxy can't tell which site is asked for. Browsers send a dummy one, so Chrome in the box can't open https sites through the proxy. Port 443 also carries nothing but TLS. `--open-net` lifts both.
 - **Only ports 80 and 443 go through the proxy**, so git over ssh doesn't work in the box. Use https remotes.
 - **Node's built-in `fetch` follows the proxy settings from Node 24** (`NODE_USE_ENV_PROXY`). With older Node, `fetch` gets no network in the box; npm, pnpm, yarn, git, curl, pip, cargo and the agents use the proxy.
 - **Without `passt` installed on Linux, the network limit can't be enforced**: programs that use the proxy settings are limited, others reach the whole internet. **Your localhost is open too.** Code in the box can then reach services listening on localhost and abstract unix sockets, X11 among them (which matters only if your X server lets same-user clients in without a cookie; `hazbox check` tests for that). hazbox tells you once.

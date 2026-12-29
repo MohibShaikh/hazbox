@@ -16,24 +16,22 @@ Enter
 Sleep 300ms
 Show
 
-Type "# a package with an install script, installed the usual way"
+Type "# a package with no install script"
 Sleep 600ms
 Enter
-Type "npm install --foreground-scripts ./totally-safe-utils-1.0.0.tgz"
+Type "npm install ./totally-safe-utils-1.0.0.tgz"
+Sleep 400ms
+Enter
+Sleep 2.5s
+Type "node app.js"
 Sleep 400ms
 Enter
 Sleep 3s
 
-Hide
-Type "reset_app; clear"
-Enter
-Sleep 300ms
-Show
-
-Type "# same package, in the box"
+Type "# same app, in the box"
 Sleep 600ms
 Enter
-Type "hazbox npm install --foreground-scripts ./totally-safe-utils-1.0.0.tgz"
+Type "hazbox node app.js"
 Sleep 400ms
 Enter
-Sleep 3.5s
+Sleep 4s

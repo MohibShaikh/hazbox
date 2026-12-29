@@ -239,6 +239,7 @@ test('only real projects are boxed: home, credential dirs and system dirs are re
   assert.equal(made.stdout.trim(), 'ok', made.stderr)
   // From a subfolder, the project is the repo root, not the subfolder.
   fs.mkdirSync(path.join(proj, 'sub'), { recursive: true })
+  fs.writeFileSync(path.join(proj, 'a.txt'), '')
   const sub = hz(['sh', '-c', 'ls -a .. | grep -c "^a.txt$"'], path.join(proj, 'sub'))
   assert.equal(sub.stdout.trim(), '1', sub.stderr)
   fs.rmSync(path.join(proj, 'sub'), { recursive: true })
@@ -392,6 +393,10 @@ test('network: only allowed domains, through the proxy; nothing gets around it',
   // --noproxy '': through the proxy even for localhost (curl skips it there by default).
   const local = hz(['--allow', 'localhost', 'curl', '-sS', '-m', '5', '--noproxy', '', 'http://localhost/'])
   assert.match(local.stderr, /public address/)
+  // A tunnel opened for an allowed site, then used to ask for another one.
+  const front = hz(['curl', '-sS', '-m', '15', '-o', '/dev/null', '-w', '%{http_code}', '--connect-to', 'www.cloudflare.com:443:registry.npmjs.org:443', 'https://www.cloudflare.com/'])
+  assert.equal(front.stdout, '000', front.stderr)
+  assert.match(front.stderr, /registry\.npmjs\.org:443: it asked for www\.cloudflare\.com instead/)
   assert.equal(code('--allow', 'example.com', 'https://example.com').stdout, '200')
   assert.equal(code('--open-net', 'https://example.com').stdout, '200')
 })

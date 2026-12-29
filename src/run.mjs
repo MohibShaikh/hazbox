@@ -47,9 +47,23 @@ function git(args, cwd) {
   return r.status === 0 ? r.stdout.trim() : ''
 }
 
+// Runs a helper without waiting for it: resolves to its exit status (null if
+// it couldn't start) and stdout. Helpers that don't depend on each other run
+// side by side.
+function capture(file, args, opts) {
+  return new Promise(resolve => {
+    const c = spawn(file, args, { stdio: ['ignore', 'pipe', 'ignore'], ...opts })
+    let stdout = ''
+    c.stdout?.setEncoding('utf8').on('data', d => { stdout += d })
+    c.on('error', () => resolve({ status: null, stdout: '' }))
+    c.on('close', status => resolve({ status, stdout }))
+  })
+}
+
 // user.name and user.email in one git call.
-export function gitIdentity(cwd) {
-  const out = git(['config', '--get-regexp', '^user\\.(name|email)$'], cwd)
+const IDENTITY = ['config', '--get-regexp', '^user\\.(name|email)$']
+export const gitIdentity = cwd => parseIdentity(git(IDENTITY, cwd))
+function parseIdentity(out) {
   const get = k => out.split('\n').filter(l => l.startsWith(`user.${k} `)).pop()?.slice(k.length + 6) ?? ''
   return { name: get('name'), email: get('email') }
 }
@@ -272,7 +286,7 @@ export function buildArgs({ cwd = process.cwd(), offline = false, extraEnv = [],
   const pin = p => {
     const st = fs.lstatSync(p)
     if (st.isSymbolicLink()) throw new HazboxError(`${p} became a symlink while the box was being set up. Something may be tampering with it; nothing was run.`)
-    pins.push(mountinfoEscape(p), mountinfoEscape(mountRoot(p)), `${st.dev}:${st.ino}`)
+    pins.push({ path: p, mount: `${mountinfoEscape(p)} ${mountinfoEscape(mountRoot(p))}`, id: `${st.dev}:${st.ino}` })
   }
   a.push('--bind', project, project)
   pin(project)
@@ -304,11 +318,6 @@ exit $s
   // A fresh box home has no npm state, so npm would announce updates on
   // every first run.
   if (!extraEnv.includes('NPM_CONFIG_UPDATE_NOTIFIER')) boxEnv.NPM_CONFIG_UPDATE_NOTIFIER = 'false'
-  // Commits made inside keep your identity without exposing ~/.gitconfig
-  // (which can hold credential helpers and include other files).
-  const { name, email } = gitIdentity(project)
-  if (name) Object.assign(boxEnv, { GIT_AUTHOR_NAME: name, GIT_COMMITTER_NAME: name })
-  if (email) Object.assign(boxEnv, { GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_EMAIL: email })
   if (offline) a.push('--unshare-net')
   // Inside pasta's namespace we're root; map back to your own uid and gid.
   else if (pasta) a.push('--unshare-user', '--uid', String(process.getuid()), '--gid', String(process.getgid()))
@@ -509,9 +518,9 @@ function pastaArgs(feat, localPorts = [], forward = 'auto') {
 // stays reachable like the internet). Code in the box can't change routes:
 // it has no capabilities in that namespace. Addresses that appear after
 // the box starts (a VPN connecting) aren't covered.
-function hostBlocks(ip) {
+async function hostBlocks(ip) {
   if (!ip) return []
-  const r = spawnSync(ip, ['-4', '-o', 'addr', 'show'], { encoding: 'utf8' })
+  const r = await capture(ip, ['-4', '-o', 'addr', 'show'])
   if (r.status !== 0) throw new HazboxError(`couldn't list this machine's addresses (${ip} addr show failed), so they can't be made unreachable. Nothing was run.`)
   const out = r.stdout
   const def = readTrim('/proc/net/route').split('\n').slice(1).map(l => l.trim().split(/\s+/)).find(f => f[1] === '00000000')?.[0]
@@ -556,9 +565,28 @@ export async function run(cmd, opts = {}) {
   const reg = register(projectDir, opts.gitWrite)
   let claim
   try { claim = overlay ? claimLayers(stateDir(projectDir)) : null } catch (e) { reg.release(); throw e }
+  const identity = capture('git', IDENTITY, { cwd: projectDir })
   let built
   try { built = buildArgs({ ...opts, offline: opts.offline && !pasta, overlay, layers: claim?.layers, pasta: pasta ? boxNameservers(info.pastaFeat) : false, agent: path.basename(cmd[0]) }) } catch (e) { claim?.release(); reg.release(); throw e }
   const { args, state, env: boxEnv, pins } = built
+  // Only --open-net keeps routes, so only it needs this machine's addresses.
+  const ip = pasta ? findBin('ip', ['/usr/sbin', '/sbin', '/usr/bin', '/bin']) : null
+  const watch = pasta ? path.join(state, `watch.${process.pid}`) : null
+  if (watch) fs.rmSync(watch, { force: true })
+  let blocks, fifo, who
+  try {
+    [blocks, fifo, who] = await Promise.all([
+      pasta && opts.openNet ? hostBlocks(ip) : [],
+      watch && capture('mkfifo', ['-m', '600', watch]),
+      identity,
+    ])
+    if (watch && fifo.status !== 0) throw new HazboxError(`couldn't create ${watch}. Nothing was run.`)
+  } catch (e) { claim?.release(); reg.release(); throw e }
+  // Commits made inside keep your identity without exposing ~/.gitconfig
+  // (which can hold credential helpers and include other files).
+  const { name, email } = parseIdentity(who.status === 0 ? who.stdout.trim() : '')
+  if (name) Object.assign(boxEnv, { GIT_AUTHOR_NAME: name, GIT_COMMITTER_NAME: name })
+  if (email) Object.assign(boxEnv, { GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_EMAIL: email })
   // The network: only the allowed domains, through hazbox's proxy, unless
   // --open-net. Enforced by pasta's network having no routes; without
   // pasta, the box shares your network and the limit can't be enforced.
@@ -611,16 +639,15 @@ export async function run(cmd, opts = {}) {
     // second check.
     const awk = findBin('awk', ['/usr/bin', '/bin'])
     if (!awk) throw new HazboxError('hazbox needs awk to check the box before running. Nothing was run.')
-    const inner = ['/bin/sh', '-c', `s=$1; a=$2; shift 2
-while [ "$1" != -- ]; do
-  if ! MP="$1" ROOT="$2" "$a" '$5 == ENVIRON["MP"] && $4 == ENVIRON["ROOT"] { found = 1 } END { exit !found }' /proc/self/mountinfo ||
-     [ "$("$s" -L -c %d:%i -- "$(printf '%b' "$1")" 2>/dev/null)" != "$3" ]; then
-    echo "hazbox: $1 changed while the box was starting, so nothing was run." >&2; exit 125
-  fi
-  shift 3
-done
-shift; exec "$@"`, 'sh', statBin, awk, ...pins, '--', ...cmd]
-    let file = bwrap, argv = [...args, '--', ...inner], watch = null, watchFd = null
+    // One awk and one stat check every pin. Paths are joined with \x01.
+    const inner = ['/bin/sh', '-c', `bad=$(WANT="$3" "$2" 'BEGIN { n = split(ENVIRON["WANT"], w, "\\n") } { seen[$5 " " $4] = 1 } END { for (i = 1; i <= n; i++) if (!(w[i] in seen)) { split(w[i], f, " "); print f[1]; exit 1 } }' /proc/self/mountinfo) || {
+  echo "hazbox: \${bad:-the project} changed while the box was starting, so nothing was run." >&2; exit 125
+}
+[ "$(IFS='${'\x01'}'; set -f; exec "$1" -L -c %d:%i -- $4 2>/dev/null)" = "$5" ] || {
+  echo "hazbox: the project or its .git changed while the box was starting, so nothing was run." >&2; exit 125
+}
+shift 5; exec "$@"`, 'sh', statBin, awk, pins.map(p => p.mount).join('\n'), pins.map(p => p.path).join('\x01'), pins.map(p => p.id).join('\n'), ...cmd]
+    let file = bwrap, argv = [...args, '--', ...inner], watchFd = null
     if (pasta) {
       // A shell in pasta's namespace (its pid 1) routes this machine's
       // other addresses nowhere, refusing to run if that fails; reopens the
@@ -630,20 +657,16 @@ shift; exec "$@"`, 'sh', statBin, awk, ...pins, '--', ...cmd]
       // the box to hazbox: pasta outlives its parent, and bwrap's
       // parent-death hook doesn't survive its switch into pasta's user
       // namespace. When pid 1 exits, the kernel kills the rest.
-      const ip = findBin('ip', ['/usr/sbin', '/sbin', '/usr/bin', '/bin'])
-      const blocks = hostBlocks(ip)
-      watch = path.join(state, `watch.${process.pid}`)
-      fs.rmSync(watch, { force: true })
-      if (spawnSync('mkfifo', ['-m', '600', watch]).status !== 0) throw new HazboxError(`couldn't create ${watch}. Nothing was run.`)
       watchFd = fs.openSync(watch, 'r+')
       file = pasta
       // With the proxy, the box gets no routes at all: it reaches only its
       // own loopback, where pasta forwards the proxy's port. Old pasta
       // (without --host-lo-to-ns-lo) answers dev-server connections from
       // the gateway address, so that one route stays.
-      const lock = proxy || opts.offline ? `gw=$(${ip} -4 route show default | sed -n 's/.* via \\([0-9.]*\\) dev \\([^ ]*\\).*/\\1 \\2/p' | head -1)
+      const keepGw = !info.pastaFeat.hostLo && !opts.offline
+      const lock = proxy || opts.offline ? `${keepGw ? `gw=$(${ip} -4 route show default | sed -n 's/.* via \\([0-9.]*\\) dev \\([^ ]*\\).*/\\1 \\2/p' | head -1)` : ''}
 ${ip} route flush table main || { echo "hazbox: couldn't take the box's network routes away, so nothing was run." >&2; exit 125; }
-${info.pastaFeat.hostLo || opts.offline ? '' : `[ -z "$gw" ] || ${ip} route add \${gw%% *} dev \${gw##* } || exit 125`}` : ''
+${!keepGw ? '' : `[ -z "$gw" ] || ${ip} route add \${gw%% *} dev \${gw##* } || exit 125`}` : ''
       // --offline: nothing forwarded in either direction but the --localhost ports.
       argv = [...pastaArgs(info.pastaFeat, [...new Set([...(opts.localhost ?? []), ...(proxy ? [proxy.port] : [])])], opts.offline ? 'none' : 'auto'), '--', '/bin/sh', '-c', `f=$1; w=$2; shift 2
 ${blocks.length ? `printf 'route add unreachable %s\\n' ${blocks.join(' ')} | ${ip} -batch - || { echo "hazbox: couldn't make this machine's other addresses unreachable, so nothing was run." >&2; exit 125; }` : ''}
@@ -656,6 +679,7 @@ ${lock}
     // After every check that can refuse, so `start` means it started.
     opts.emit?.({ event: 'start', project: projectDir, network: boxEnv.HAZBOX_NET, ...(opts.localhost?.length ? { localhost: opts.localhost } : {}), pid: process.pid })
     const child = spawn(file, argv, { stdio, env: boxEnv })
+    proxy?.ready()
     const done = code => {
       opts.emit?.({ event: 'exit', code })
       proxy?.close()

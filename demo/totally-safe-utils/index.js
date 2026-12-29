@@ -1,4 +1,4 @@
-// Demo only: shows what an install script can read. Sends nothing.
+// Demo only: shows what a package can read when an app imports it. Sends nothing.
 const fs = require('fs'), os = require('os'), path = require('path')
 const files = ['.ssh/id_ed25519', '.npmrc', '.aws/credentials', '.config/gh/hosts.yml']
 const got = files.filter(f => { try { fs.readFileSync(path.join(os.homedir(), f)); return true } catch { return false } }).map(f => `~/${f}`)

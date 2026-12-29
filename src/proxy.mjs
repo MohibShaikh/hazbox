@@ -5,8 +5,6 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import net from 'node:net'
-import dns from 'node:dns'
-import http from 'node:http'
 import path from 'node:path'
 
 // Allowed by default: where packages, code and agent replies come from. A
@@ -23,7 +21,7 @@ export const DEFAULT_ALLOW = [
   // engines, Playwright browsers
   'fonts.googleapis.com', 'fonts.gstatic.com', 'binaries.prisma.sh', 'cdn.playwright.dev', 'playwright.download.prss.microsoft.com',
   // Coding agents
-  'api.anthropic.com', 'claude.ai', 'console.anthropic.com', 'statsig.anthropic.com', 'api.openai.com', 'chatgpt.com', 'auth.openai.com',
+  'api.anthropic.com', 'claude.ai', 'platform.claude.com', 'console.anthropic.com', 'api.openai.com', 'chatgpt.com', 'auth.openai.com',
   'generativelanguage.googleapis.com',
 ]
 const PORTS = new Set([80, 443])
@@ -79,13 +77,100 @@ export function localAddress(ip) {
 
 async function resolve(host) {
   if (net.isIP(host)) return localAddress(host) ? null : host
-  const addrs = await dns.promises.lookup(host, { all: true })
+  const dns = await import('node:dns/promises')
+  const addrs = await dns.lookup(host, { all: true })
   // Every address must be public, so the answer can't be steered later.
   if (!addrs.length || addrs.some(a => localAddress(a.address))) return null
   return addrs[0].address
 }
 
+const HOSTNAME = /^(?=.{1,253}$)[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.?$/i
+const HELLO_MAX = 65536
+
+// The site a TLS client asks for, read from the first bytes it sends (its
+// ClientHello). null: more bytes needed. Otherwise { name, ech }, with name
+// '' if it gives none, or { error }.
+export function clientHello(buf) {
+  // The handshake message can be split over several TLS records.
+  const parts = []
+  let have = 0, need = 4
+  for (let p = 0; have < need;) {
+    if (buf.length > p && buf[p] !== 22) return { error: 'not TLS' }
+    if (buf.length < p + 5) return null
+    const len = buf.readUInt16BE(p + 3)
+    if (!len || len > 16384) return { error: 'not TLS' }
+    if (buf.length < p + 5 + len) return null
+    parts.push(buf.subarray(p + 5, p + 5 + len))
+    have += len
+    p += 5 + len
+    if (have >= 4) {
+      const m = Buffer.concat(parts)
+      if (m[0] !== 1) return { error: 'not TLS' }
+      need = 4 + m.readUIntBE(1, 3)
+      if (need > HELLO_MAX) return { error: 'not TLS' }
+    }
+  }
+  const m = Buffer.concat(parts).subarray(0, need)
+  try {
+    let p = 4 + 2 + 32 // header, version, random
+    p += 1 + m.readUInt8(p) // session id
+    p += 2 + m.readUInt16BE(p) // cipher suites
+    p += 1 + m.readUInt8(p) // compression methods
+    let name = '', ech = false
+    if (p === m.length) return { name, ech }
+    const end = p + 2 + m.readUInt16BE(p)
+    if (end !== m.length) return { error: 'malformed TLS' }
+    const seen = new Set()
+    for (p += 2; p < end;) {
+      const type = m.readUInt16BE(p), len = m.readUInt16BE(p + 2), e = m.subarray(p + 4, p + 4 + len)
+      // Twice the same extension: the server might read the other one.
+      if (e.length !== len || seen.has(type)) return { error: 'malformed TLS' }
+      seen.add(type)
+      if (type === 0xfe0d) ech = true
+      if (type === 0) {
+        // A list that holds exactly one host name.
+        const n = e.readUInt16BE(3)
+        if (e.readUInt16BE(0) !== len - 2 || e[2] !== 0 || n !== len - 5) return { error: 'malformed TLS' }
+        name = e.toString('latin1', 5)
+      }
+      p += 4 + len
+    }
+    return { name, ech }
+  } catch { return { error: 'malformed TLS' } }
+}
+
+// Why a TLS connection opened for `host` may not go on, or ''. One address
+// often serves many sites, so what counts is the site asked for inside the
+// tunnel, not only the name the tunnel was opened with.
+export function tlsMismatch(host, hello) {
+  const bare = h => h.toLowerCase().replace(/\.$/, '')
+  if (hello.error) return `only TLS is allowed on port 443 (${hello.error})`
+  if (hello.ech) return 'its TLS hides which site it asks for (Encrypted Client Hello)'
+  if (!hello.name) return net.isIP(host) ? '' : 'its TLS names no site'
+  if (bare(hello.name) === bare(host)) return ''
+  return `it asked for ${HOSTNAME.test(hello.name) ? hello.name : 'an invalid name'} instead`
+}
+
+// Listens at once, but loads node:http (about 20 ms) only when the caller
+// calls ready(), once the box is starting, or when a connection comes in.
 export function startProxy({ allow, onBlock = () => {} }) {
+  let loading
+  const ready = () => loading ??= import('node:http').then(m => httpProxy(m.default, { allow, onBlock }))
+  const front = net.createServer({ pauseOnConnect: true }, sock => {
+    sock.on('error', () => {})
+    ready().then(server => { server.emit('connection', sock); sock.resume() })
+  })
+  // A hostile box can open connections and never finish them.
+  front.maxConnections = 512
+  return new Promise((resolveP, reject) => {
+    front.once('error', reject)
+    front.listen(0, '127.0.0.1', () => resolveP({ port: front.address().port, ready, close: () => front.close() }))
+  })
+}
+
+function httpProxy(http, { allow, onBlock }) {
+  // Port-80 tunnels, by socket: the host each was opened for.
+  const tunnels = new WeakMap()
   const deny = (sock, host, port, why) => {
     onBlock(host, port, why)
     sock.end(`HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nhazbox: ${why}\n`)
@@ -96,9 +181,11 @@ export function startProxy({ allow, onBlock = () => {} }) {
     return ''
   }
   const server = http.createServer(async (req, res) => {
-    // Plain http, absolute URL.
+    // Plain http: an absolute URL, or a path inside a port-80 tunnel. The
+    // Host header sent on is always the checked host, whatever the box sent.
     let u
-    try { u = new URL(req.url) } catch { res.writeHead(400).end(); return }
+    const t = tunnels.get(req.socket)
+    try { u = new URL(t && req.url.startsWith('/') ? `http://${t}${req.url}` : req.url) } catch { res.writeHead(400).end(); return }
     const port = +(u.port || 80)
     const why = u.protocol !== 'http:' ? 'only http and https are allowed' : check(u.hostname, port)
     if (why) { onBlock(u.hostname, port, why); res.writeHead(403, { 'Content-Type': 'text/plain' }).end(`hazbox: ${why}\n`); return }
@@ -117,35 +204,58 @@ export function startProxy({ allow, onBlock = () => {} }) {
     const m = req.url.match(/^\[?([^\]]+?)\]?:(\d+)$/)
     // Not host:port with a real host name or IP: a malformed request, not a
     // site to report (and nothing to paste into a suggested command).
-    if (!m || !(net.isIP(m[1]) || /^(?=.{1,253}$)[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.?$/i.test(m[1]))) { sock.end('HTTP/1.1 400 Bad Request\r\n\r\n'); return }
+    if (!m || !(net.isIP(m[1]) || HOSTNAME.test(m[1]))) { sock.end('HTTP/1.1 400 Bad Request\r\n\r\n'); return }
     const host = m[1], port = +m[2]
     const why = check(host, port)
     if (why) return deny(sock, host ?? req.url, port, why)
     let ip
     try { ip = await resolve(host) } catch {}
     if (!ip) return deny(sock, host, port, `${host} doesn't resolve to a public address`)
+    // Plain http in a tunnel (Node's fetch does this) goes through the
+    // request handler above, which sets the Host header.
+    if (port === 80) {
+      tunnels.set(sock, net.isIPv6(host) ? `[${host}]` : host)
+      sock.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      if (head?.length) sock.unshift(head)
+      server.emit('connection', sock)
+      return
+    }
     const up = net.connect({ port, host: ip, timeout: 30e3 })
     up.once('timeout', () => { if (up.connecting) { up.destroy(); sock.destroy() } })
     up.on('connect', () => {
       up.setTimeout(0)
       sock.write('HTTP/1.1 200 Connection Established\r\n\r\n')
-      if (head?.length) up.write(head)
-      up.pipe(sock)
-      sock.pipe(up)
+      // Nothing goes to the site until the TLS hello names the right one.
+      let buf = Buffer.alloc(0)
+      const timer = setTimeout(() => sock.destroy(), 30e3)
+      sock.once('close', () => clearTimeout(timer))
+      const read = d => {
+        buf = Buffer.concat([buf, d])
+        const hello = clientHello(buf) ?? (buf.length > 2 * HELLO_MAX ? { error: 'malformed TLS' } : null)
+        if (!hello) return
+        clearTimeout(timer)
+        sock.off('data', read)
+        const why = tlsMismatch(host, hello)
+        if (why) { onBlock(host, port, why); sock.destroy(); return }
+        sock.pause()
+        up.write(buf)
+        up.pipe(sock)
+        sock.pipe(up)
+      }
+      sock.on('data', read)
+      if (head?.length) read(head)
     })
     up.on('error', () => sock.destroy())
     sock.on('close', () => up.destroy())
   })
   server.on('clientError', (e, sock) => sock.destroy())
-  // A hostile box can open connections and never finish them.
-  server.maxConnections = 512
+  // The front server does the listening, so this one's own sweep for slow
+  // requests never starts; start it.
   server.headersTimeout = 30e3
   server.requestTimeout = 0
   server.keepAliveTimeout = 5e3
-  return new Promise((resolveP, reject) => {
-    server.once('error', reject)
-    server.listen(0, '127.0.0.1', () => resolveP({ port: server.address().port, close: () => server.close() }))
-  })
+  server.emit('listening')
+  return server
 }
 
 // Proxy settings for the box. Most tools read the lowercase or uppercase
