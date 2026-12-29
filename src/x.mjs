@@ -4,6 +4,7 @@ import readline from 'node:readline/promises'
 import os from 'node:os'
 import { run as runBox, findProject, HazboxError, netLimitEnforced, checkOptions, preflight } from './run.mjs'
 import { allowed } from './proxy.mjs'
+import { ago, count, bold, dim, green, yellow, quote } from './ui.mjs'
 
 const DAY = 86400e3
 
@@ -71,12 +72,12 @@ async function cardFrom(name, want, downloads) {
     repository: typeof v.repository === 'string' ? v.repository : v.repository?.url ?? null,
   }
   const w = []
-  if (c.ageDays !== null && c.ageDays < 7) w.push(`this version is ${c.ageDays} day(s) old; brand-new releases carry the most risk`)
-  if (c.packageAgeDays !== null && c.packageAgeDays < 30) w.push(`the package itself is only ${c.packageAgeDays} day(s) old`)
+  if (c.ageDays !== null && c.ageDays < 7) w.push(`this version came out ${ago(c.ageDays)}; brand-new releases carry the most risk`)
+  if (c.packageAgeDays !== null && c.packageAgeDays < 30) w.push(`the package is new: first published ${ago(c.packageAgeDays)}`)
   if (c.previousPublisher && c.publisher && c.previousPublisher !== c.publisher) w.push(`published by ${c.publisher}; the previous version was published by ${c.previousPublisher}`)
   if (scripts.length) w.push(`runs install scripts: ${scripts.join(', ')}`)
-  if (!c.provenance && !c.trustedPublisher) w.push('published from a personal machine or token (no provenance, no trusted publishing)')
-  if (c.weeklyDownloads !== null && c.weeklyDownloads < 1000) w.push(`low usage: ${c.weeklyDownloads} downloads last week`)
+  if (!c.provenance && !c.trustedPublisher) w.push('nothing ties it to its source code (no provenance)')
+  if (c.weeklyDownloads !== null && c.weeklyDownloads < 1000) w.push(`few people use it: ${count(c.weeklyDownloads, 'download')} last week`)
   if (c.deprecated) w.push(`deprecated: ${c.deprecated}`)
   c.warnings = w
   return c
@@ -94,14 +95,22 @@ export const clean = v => typeof v === 'string' ? v.replace(/[\x00-\x1f\x7f-\x9f
 
 const size = n => n == null ? '?' : n > 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.round(n / 1e3)} kB`
 
-const X_HELP = `hazbox x [-y] [--json] [--offline] [--here] <package>[@version] [args...]
+const X_HELP = `Usage: hazbox x [-y] [--json] [--offline] [--here] <package>[@version] [args...]
 
-Shows who published the package, when, and its size, then runs it with npx
-in the box after you say yes. Run options (--allow, --open-net, --env, ...)
-go before x: hazbox --allow api.example.com x some-cli
+Shows who published a package, when, and its size. If you say yes, runs it
+with npx in the box.
+
+  -y, --yes  run without asking
+  --json     print the card as JSON and stop
+  --offline  no internet: only what npm already has
+  --here     use exactly this folder as the project
+
+Other options go before x: hazbox --allow api.example.com x some-cli
 `
 
 export async function main(argv, run = {}) {
+  // The command as typed, for the -y hint; at: where x's own arguments start.
+  const typed = process.argv.slice(2), at = typed.length - argv.length
   const f = { yes: false, json: false, offline: !!run.offline, here: !!run.here }
   while (argv[0]?.startsWith('-')) {
     const a = argv.shift()
@@ -110,7 +119,7 @@ export async function main(argv, run = {}) {
     else if (a === '--json') f.json = true
     else if (a === '--offline') f.offline = true
     else if (a === '--here') f.here = true
-    else throw new HazboxError(`unknown flag ${a}`)
+    else throw new HazboxError(`x has no option ${a}. All options: hazbox x --help`)
   }
   const spec = argv.shift()
   if (!spec) throw new HazboxError('usage: hazbox x [-y] [--json] [--offline] [--here] <package>[@version] [args...]')
@@ -126,24 +135,28 @@ export async function main(argv, run = {}) {
   const c = clean(await card(spec))
   if (f.json) { console.log(JSON.stringify(c, null, 2)); return 0 }
 
-  const src = c.provenance ? 'provenance ✓' : c.trustedPublisher ? `trusted publishing ✓ (${c.trustedPublisher})` : 'published by hand'
+  const err = process.stderr
+  const src = c.provenance ? 'built in public, with provenance' : c.trustedPublisher ? `trusted publishing (${c.trustedPublisher})` : 'published by hand'
   const boxed = ['linux', 'darwin'].includes(process.platform)
-  process.stderr.write(`
-  ${c.package}@${c.version}
-  published  ${c.published ?? '?'}${c.ageDays !== null ? ` (${c.ageDays}d ago)` : ''} by ${c.publisher ?? '?'}
-  usage      ${c.weeklyDownloads?.toLocaleString('en-US') ?? '?'} downloads/week · ${size(c.unpackedSize)} · ${c.dependencies} deps
-  source     ${src} · ${c.repository ?? 'no repo listed'}
-  it gets    ${boxed ? `this project only · no secrets · network: ${f.offline ? (run.localhost?.length ? `none but localhost:${run.localhost.join(',')}` : 'none') : run.openNet ? 'all' : netLimitEnforced() ? (run.allowOnly ? `only ${run.allow.join(', ')}` : 'allowed sites only') : 'all (allowlist not enforced: pasta is missing or broken)'}` : `NOT SANDBOXED (hazbox runs commands on Linux and macOS only)`}
-${c.warnings.length ? c.warnings.map(x => `  ⚠ ${x}`).join('\n') : '  no warnings'}
-
-`)
+  const net = f.offline ? (run.localhost?.length ? `only localhost:${run.localhost.join(',')}` : 'no internet') : run.openNet ? 'the whole internet'
+    : !boxed || netLimitEnforced() ? (run.allowOnly ? `only ${run.allow.join(', ')}` : ['allowed sites', ...(run.allow ?? [])].join(', ')) : 'the whole internet (pasta is missing or broken, so it can\'t be limited)'
+  // What you opened up with options, so the card never says less than is true.
+  const extra = [...(!f.offline ? (run.localhost ?? []).map(p => `localhost:${p}`) : []), ...(run.extraEnv ?? []).map(n => `$${n}`)]
+  const row = (k, v) => `  ${dim(k.padEnd(10), err)} ${v}\n`
+  err.write(`\n  ${bold(`${c.package}@${c.version}`, err)}\n\n`
+    + row('Published', `${c.ageDays !== null ? `${ago(c.ageDays)}, ` : ''}by ${c.publisher ?? 'unknown'}${c.published ? dim(`  ${c.published}`, err) : ''}`)
+    + row('Used', `${c.weeklyDownloads != null ? count(c.weeklyDownloads, 'download') : 'unknown downloads'} a week`)
+    + row('Size', `${size(c.unpackedSize)}, ${count(c.dependencies, 'dependency', 'dependencies')}`)
+    + row('Source', `${src}${c.repository ? dim(`  ${c.repository.replace(/^git\+/, '').replace(/\.git$/, '')}`, err) : ', no repo listed'}`)
+    + row('Can reach', boxed ? `this project, ${[net, ...extra].join(', ')}\n${' '.repeat(13)}(not your keys or logins)` : 'EVERYTHING: hazbox can only box commands on Linux and macOS')
+    + '\n' + (c.warnings.length ? c.warnings.map(x => `  ${yellow('!', err)} ${x}\n`).join('') : `  ${green('✓', err)} No warnings\n`) + '\n')
   if (!boxed) return 0
   if (!f.yes) {
-    if (!process.stdin.isTTY) throw new HazboxError('not a terminal; pass -y to run')
+    if (!process.stdin.isTTY) throw new HazboxError(`nobody is here to answer, so nothing was run. If the card looks right, add -y:\n  ${['hazbox', ...typed.slice(0, at), '-y', ...typed.slice(at)].map(quote).join(' ')}`)
     const rl = readline.createInterface({ input: process.stdin, output: process.stderr })
-    const ans = (await rl.question('  run it? [y/N] ')).trim().toLowerCase()
+    const ans = (await rl.question('  Run it in the box? [y/N] ')).trim().toLowerCase()
     rl.close()
-    if (ans !== 'y' && ans !== 'yes') { run.emit?.({ event: 'error', message: 'you said no at the prompt; nothing was run' }); return 1 }
+    if (ans !== 'y' && ans !== 'yes') { run.emit?.({ event: 'error', message: 'you said no at the prompt; nothing was run' }); err.write('  Nothing was run.\n'); return 1 }
   }
   // npx --offline: use the cache only, instead of retrying the network.
   return runBox(['npx', '--yes', ...(f.offline ? ['--offline'] : []), `${c.package}@${c.version}`, ...argv], boxOpts)

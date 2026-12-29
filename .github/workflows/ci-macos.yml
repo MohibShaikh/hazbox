@@ -27,4 +27,4 @@ jobs:
       - name: check runs on macOS
         run: node bin/hazbox.mjs check || test $? -eq 1
       - name: macOS box tests
-        run: node --test --test-reporter=spec test/mac.test.mjs
+        run: bash scripts/ci-test.sh 480 test.log --test-reporter=spec test/mac.test.mjs && cat test.log

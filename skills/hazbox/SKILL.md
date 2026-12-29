@@ -56,6 +56,9 @@ registries, git hosts and the Anthropic and OpenAI APIs are allowed already.
 
 - If the task needs that host, rerun with `--allow HOST` (before the command):
   `hazbox --allow api.stripe.com npm test`.
+- "it asked for X instead" means code opened a connection to an allowed site
+  and used it to ask for another one. Normal tools don't do that. Stop and tell
+  the user which command did it.
 - Don't reach for `--open-net`: it opens the whole internet. Ask the user
   first.
 - Don't add hosts to `~/.config/hazbox/allow` yourself. That file applies to

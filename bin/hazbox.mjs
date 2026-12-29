@@ -2,47 +2,60 @@
 import { readFileSync } from 'node:fs'
 import { HazboxError, run, checkOptions, openEventsFor } from '../src/run.mjs'
 import { validDomain, domainOf } from '../src/proxy.mjs'
+import { bold, dim, cyan, red, nearest, mascot } from '../src/ui.mjs'
 
-const HELP = `hazbox: run commands and agents where they can see your project and nothing else.
+const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).version
+const INTRO = `
+${mascot('hello', ['', `${bold('hazbox')} ${dim(VERSION)}`, 'Runs code where it sees your project and nothing else.'])}
+${bold('Usage')}
+  hazbox ${cyan('<command>')}     run any command in the box
+  hazbox ${cyan('check')}         see what code can reach on this machine
+  hazbox ${cyan('x <package>')}   see who published a package, then run it in the box
+  hazbox ${cyan('prune')}         clean up after deleted projects
 
-  hazbox <command> [args]        run a command in the box (Linux, macOS)
-  hazbox check [--json]          show what code running here could steal
-                                 (exits 1 if anything is exposed, 0 if nothing is)
-  hazbox x [-y] <pkg>[@ver] [args]  show who published a package, then run it in the box
-                                 (-y: run without asking; flags go before the package)
-  hazbox prune [--all]           delete box state of projects that no longer exist
-  hazbox --version
-
-Run options (before the command):
-  --offline          no network (with --localhost, only those ports on your localhost)
-  --localhost PORT   let the box reach one service on your localhost, e.g. 5432 (repeatable, or 5432,6379)
-  --env NAME         pass one more environment variable through (repeatable)
-  --allow DOMAIN     let the box reach one more domain, e.g. api.stripe.com (repeatable, or a,b;
-                     .example.com allows its subdomains too). Also read from ~/.config/hazbox/allow
-  --allow-only DOMAIN  allow only these domains, instead of the defaults plus them (repeatable, or a,b)
-  --open-net         let the box reach the whole internet, not only the allowed domains
-  --events-fd N      write what hazbox does (start, blocked sites, errors, exit) to open fd N as
-                     JSON lines, apart from the command's output: hazbox --events-fd 3 ... 3>~/ev.jsonl
-                     (a file outside the project, or a pipe from your orchestrator)
-  --events-id NAME   the same, to ~/.local/share/hazbox/events/NAME.jsonl
-  --git-write        allow git commits inside (hooks and config stay read-only)
-  --here             use exactly this folder as the project, even inside a bigger one
-
-Examples:
+${bold('Examples')}
   hazbox npm install
   hazbox npm run dev
-  hazbox --localhost 5432 --env DATABASE_URL npm test
   hazbox claude
-  npx hazbox check
 `
+const HELP = `${INTRO}
+${bold('Options')} ${dim('(before the command)')}
+
+  Network
+    --allow SITE        also allow a site, like api.stripe.com or .example.com
+    --allow-only SITE   allow only this site, not the default list
+    --localhost PORT    let it use a service on your machine, e.g. 5432
+    --offline           no internet
+    --open-net          the whole internet
+
+  Access
+    --env NAME          pass an environment variable through
+    --git-write         let it commit (hooks and config stay read-only)
+    --here              use exactly this folder as the project
+
+  For scripts
+    --events-id NAME    log to ~/.local/share/hazbox/events/NAME.jsonl
+    --events-fd N       log to an open file descriptor
+
+  Other
+    --version           print the version
+    check, x and prune have a --help of their own
+
+  Repeat --allow, --allow-only, --localhost and --env, or separate sites and
+  ports with commas. Sites in ~/.config/hazbox/allow are always allowed.
+
+${dim('Details and limits: https://github.com/MohibShaikh/hazbox')}
+`
+const OPTIONS = ['--allow', '--allow-only', '--localhost', '--offline', '--open-net', '--env', '--git-write', '--here', '--events-id', '--events-fd', '--help', '--version']
 
 const cliOpts = { offline: false, extraEnv: [], here: false, gitWrite: false, localhost: [], allow: [], allowOnly: false, openNet: false }
 
 async function main(argv) {
   const cmd = argv[0]
-  if (!cmd || cmd === '-h' || cmd === '--help' || cmd === 'help') { process.stdout.write(HELP); return cmd ? 0 : 2 }
+  if (!cmd) { process.stdout.write(`${INTRO}\nAll options: hazbox --help\n`); return 2 }
+  if (cmd === '-h' || cmd === '--help' || cmd === 'help') { process.stdout.write(HELP); return 0 }
   if (cmd === '--version' || cmd === '-v') {
-    console.log(JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).version)
+    console.log(VERSION)
     return 0
   }
   if (cmd === 'check') return (await import('../src/check.mjs')).main(argv.slice(1))
@@ -53,9 +66,11 @@ async function main(argv) {
   const rest = [...argv]
   if (rest[0] === 'run') rest.shift()
   let ended = false
-  while (rest[0]?.startsWith('--')) {
+  while (rest[0]?.startsWith('-')) {
     const a = rest.shift()
     if (a === '--') { ended = true; break }
+    if (a === '-h' || a === '--help') { process.stdout.write(HELP); return 0 }
+    if (a === '-v' || a === '--version') { console.log(VERSION); return 0 }
     if (a === '--offline') opts.offline = true
     else if (a === '--env') {
       const name = rest.shift()
@@ -89,7 +104,10 @@ async function main(argv) {
       if (!ports.every(p => /^\d+$/.test(p) && +p > 0 && +p < 65536)) throw new HazboxError('--localhost needs a port or ports, like --localhost 5432 or --localhost 5432,6379')
       for (const p of ports.map(Number)) if (!opts.localhost.includes(p)) opts.localhost.push(p)
     }
-    else throw new HazboxError(`unknown option ${a}`)
+    else {
+      const like = nearest(a.split('=')[0], OPTIONS)
+      throw new HazboxError(`there's no option ${a}.${like ? ` Did you mean ${like}?` : ''} All options: hazbox --help`)
+    }
   }
   if (!rest.length) throw new HazboxError('no command given. Try: hazbox npm install')
   if (opts.eventsFd != null && opts.eventsId) throw new HazboxError('--events-fd and --events-id both say where events go; pick one')
@@ -105,6 +123,6 @@ async function main(argv) {
 main(process.argv.slice(2)).then(code => process.exit(code ?? 0), e => {
   // A refusal is logged, if the events file was already checked and open.
   cliOpts.emit?.({ event: 'error', message: e instanceof HazboxError ? e.message : String(e) })
-  console.error(e instanceof HazboxError ? `hazbox: ${e.message}` : e)
+  console.error(e instanceof HazboxError ? `${red('hazbox:', process.stderr)} ${e.message}` : e)
   process.exit(e instanceof HazboxError ? 2 : 1)
 })

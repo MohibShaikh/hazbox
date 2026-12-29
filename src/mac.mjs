@@ -21,7 +21,7 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { allowList, startProxy, proxyEnv, blockReporter } from './proxy.mjs'
 import {
-  HazboxError, ENV_ALLOW, TOOL_DIRS, gitIdentity, findProject, noteProject, holds, dataDir, stateDir, ownDir, gitDirs, findGit, within, readTrim,
+  HazboxError, ENV_ALLOW, TOOL_DIRS, gitIdentity, findProject, noteProject, holds, dataDir, stateDir, ownDir, gitDirs, findGit, within, readTrim, exists, missingHint, register, plain,
 } from './run.mjs'
 
 const SANDBOX_EXEC = '/usr/bin/sandbox-exec'
@@ -113,6 +113,8 @@ export async function runMac(cmd, opts = {}) {
   const HOME = fs.realpathSync.native(os.homedir())
   const project = findProject(opts.cwd ?? process.cwd(), HOME, opts.here)
   noteProject(project, opts)
+  const reg = register(project, opts.gitWrite)
+  process.on('exit', reg.release)
   const data = fs.realpathSync.native(ownDir(dataDir()))
   if (holds(data, project) || holds(project, data)) throw new HazboxError(`refusing to run: hazbox keeps its state in ${data}, which overlaps the project ${project}`)
   const state = fs.realpathSync.native(ownDir(stateDir(project)))
@@ -142,9 +144,26 @@ export async function runMac(cmd, opts = {}) {
   }
   for (const p of ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin']) if (!bins.includes(p)) bins.push(p)
 
+  if (cmd[0].includes('/') && !exists(path.resolve(opts.cwd ?? process.cwd(), cmd[0]))) {
+    console.error(`hazbox: there's no file ${cmd[0]} in the box.`)
+    opts.emit?.({ event: 'error', message: `no file ${cmd[0]} in the box` })
+    return 127
+  }
+  if (!cmd[0].includes('/') && !bins.some(d => exists(path.join(d, cmd[0])))) {
+    console.error(`hazbox: there's no command called ${cmd[0]} in the box.`)
+    missingHint(cmd, bins.join(':'))
+    opts.emit?.({ event: 'error', message: `no command called ${cmd[0]} in the box` })
+    return 127
+  }
+
   let git = gitDirs(project)
   if (git) {
     git = { dotgit: git.dotgit, dirs: git.dirs.map(d => fs.realpathSync.native(d)) }
+    // The kernel checks real paths, so a hooks folder or config that links
+    // elsewhere in the project would stay writable. Refuse it, as on Linux.
+    if (opts.gitWrite) for (const g of git.dirs) for (const [f, kind] of [['hooks', 'dir'], ['config', 'file'], ['config.worktree', 'file']]) {
+      if (exists(path.join(g, f))) plain(path.join(g, f), kind)
+    }
     readOnly.push(...git.dirs.filter(g => !within(g, project)))
   }
   // git refuses to write a read-only .git with a bare "Operation not
@@ -198,6 +217,7 @@ exit $s
     const cwd = fs.realpathSync.native(opts.cwd ?? process.cwd())
     opts.emit?.({ event: 'start', project, network: boxEnv.HAZBOX_NET, ...(opts.localhost?.length ? { localhost: opts.localhost } : {}), pid: process.pid })
     const child = spawn(SANDBOX_EXEC, ['-f', profileFile, ...cmd], { stdio, env: boxEnv, cwd, detached: true })
+    proxy?.ready()
     // A watchdog outside the box holds a pipe from hazbox; when hazbox
     // exits for any reason, SIGKILL included, the pipe closes and it kills
     // the box. The box can't signal it (signals outside the box are denied).
@@ -206,7 +226,7 @@ exit $s
     dog.stdin.on('error', () => {})
     const killAll = () => { try { process.kill(-child.pid, 'SIGKILL') } catch {} }
     process.on('exit', killAll)
-    const done = code => { opts.emit?.({ event: 'exit', code }); killAll(); dog.kill(); proxy?.close(); fs.rmSync(profileFile, { force: true }); resolve(code) }
+    const done = code => { opts.emit?.({ event: 'exit', code }); killAll(); dog.kill(); proxy?.close(); reg.release(); fs.rmSync(profileFile, { force: true }); resolve(code) }
     let forwarded = null, exited = false
     // As on Linux: if the command ignores the signal, the box goes 5 s later.
     const fwd = sig => {

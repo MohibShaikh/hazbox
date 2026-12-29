@@ -3,7 +3,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import net from 'node:net'
-import { allowed, allowList, DEFAULT_ALLOW, localAddress, validDomain, domainOf, startProxy } from '../src/proxy.mjs'
+import tls from 'node:tls'
+import http from 'node:http'
+import { Duplex } from 'node:stream'
+import { allowed, allowList, DEFAULT_ALLOW, localAddress, validDomain, domainOf, startProxy, clientHello, tlsMismatch } from '../src/proxy.mjs'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 const BIN = fileURLToPath(new URL('../bin/hazbox.mjs', import.meta.url))
@@ -130,5 +133,122 @@ test('a CONNECT to something that is not a host name or IP gets a 400 and is not
     for (const t of ['$(whoami).com:443', 'foo;id:443', `${'a'.repeat(300)}.com:443`]) assert.match(await connect(p.port, t), /400/, t)
     assert.match(await connect(p.port, 'not-allowed.example:443'), /403/)
     assert.equal(blocked.length, 1)
+  } finally { p.close() }
+})
+
+// The first bytes a real TLS client sends.
+function realHello(servername) {
+  return new Promise(resolve => {
+    const wire = new Duplex({ read() {}, write(d, _, cb) { resolve(d); cb() } })
+    tls.connect({ socket: wire, servername }).on('error', () => {})
+  })
+}
+// The same handshake message, cut into TLS records of n bytes.
+function resplit(hello, n) {
+  const out = []
+  for (let b = hello.subarray(5); b.length; b = b.subarray(n)) {
+    const part = b.subarray(0, n), h = Buffer.from([22, 3, 1, 0, 0])
+    h.writeUInt16BE(part.length, 3)
+    out.push(h, part)
+  }
+  return Buffer.concat(out)
+}
+// The hello with one more extension at the end.
+function addExtension(hello, type, body) {
+  const b = Buffer.from(hello), ext = Buffer.alloc(4)
+  ext.writeUInt16BE(type, 0)
+  ext.writeUInt16BE(body.length, 2)
+  let p = 5 + 38
+  p += 1 + b[p]
+  p += 2 + b.readUInt16BE(p)
+  p += 1 + b[p]
+  const add = 4 + body.length
+  b.writeUInt16BE(b.readUInt16BE(p) + add, p)
+  b.writeUIntBE(b.readUIntBE(6, 3) + add, 6, 3)
+  b.writeUInt16BE(b.readUInt16BE(3) + add, 3)
+  return Buffer.concat([b, ext, body])
+}
+
+test('clientHello reads the site from a real hello, however it is split', async () => {
+  const h = await realHello('registry.npmjs.org')
+  assert.deepEqual(clientHello(h), { name: 'registry.npmjs.org', ech: false })
+  for (let i = 0; i < h.length; i++) assert.equal(clientHello(h.subarray(0, i)), null, `${i} bytes`)
+  for (const n of [1, 3, 50]) assert.equal(clientHello(resplit(h, n)).name, 'registry.npmjs.org', `records of ${n}`)
+  assert.equal(clientHello(await realHello('')).name, '')
+})
+
+test('clientHello refuses what it cannot read for certain', async () => {
+  const h = await realHello('a.example.com')
+  assert.ok(clientHello(Buffer.from('GET / HTTP/1.1\r\n')).error)
+  assert.ok(clientHello(Buffer.from('SSH-2.0-x\r\n')).error)
+  // A second server name: the site might read that one.
+  const name = Buffer.from('evil.example'), sni = Buffer.concat([Buffer.from([0, name.length + 3, 0, 0, name.length]), name])
+  assert.ok(clientHello(addExtension(h, 0, sni)).error)
+  assert.equal(clientHello(addExtension(h, 0xfe0d, Buffer.alloc(8))).ech, true)
+  // Damaged anywhere, it answers rather than throws.
+  for (let i = 0; i < h.length; i++) { const b = Buffer.from(h); b[i] ^= 0xff; clientHello(b) }
+})
+
+test('tlsMismatch: the TLS name must be the host the tunnel was opened for', () => {
+  const ok = (host, name, more) => tlsMismatch(host, { name, ech: false, ...more }) === ''
+  assert.ok(ok('a.com', 'A.com'))
+  assert.ok(ok('a.com.', 'a.com'))
+  assert.ok(ok('1.1.1.1', ''))
+  assert.ok(!ok('1.1.1.1', 'evil.com'))
+  assert.ok(!ok('a.com', 'evil.com'))
+  assert.ok(!ok('a.com', ''))
+  assert.ok(!ok('a.com', 'a.com', { ech: true }))
+  assert.doesNotMatch(tlsMismatch('a.com', { name: '\x1b[2J', ech: false }), /\x1b/)
+})
+
+test('a tunnel to an allowed site reaches that site only', { timeout: 60e3, skip: process.env.HAZBOX_NO_NET ? 'no network' : false }, async () => {
+  const blocked = []
+  const p = await startProxy({ allow: ['registry.npmjs.org', 'example.com'], onBlock: (h, port, why) => blocked.push(why) })
+  const tunnel = target => new Promise((resolve, reject) => {
+    http.request({ port: p.port, host: '127.0.0.1', method: 'CONNECT', path: target }).on('connect', (res, s) => resolve(s)).on('error', reject).end()
+  })
+  const secure = async servername => {
+    const socket = await tunnel('registry.npmjs.org:443')
+    return new Promise(resolve => {
+      const s = tls.connect({ socket, servername }, () => { s.destroy(); resolve('open') })
+      s.on('error', () => resolve('closed'))
+      s.on('close', () => resolve('closed'))
+    })
+  }
+  try {
+    assert.equal(await secure('registry.npmjs.org'), 'open')
+    assert.equal(await secure('www.cloudflare.com'), 'closed')
+    assert.match(blocked.join(), /asked for www\.cloudflare\.com/)
+    // Plain http: the Host header is the tunnel's host, whatever is sent.
+    const s = await tunnel('example.com:80')
+    const reply = await new Promise(resolve => {
+      let b = ''
+      s.on('data', d => { b += d })
+      s.on('close', () => resolve(b))
+      s.write('GET / HTTP/1.1\r\nHost: www.cloudflare.com\r\nConnection: close\r\n\r\n')
+    })
+    assert.match(reply, /^HTTP\/1\.1 200/)
+    assert.match(reply, /Example Domain/)
+  } finally { p.close() }
+})
+
+test('port 443 takes no plain http, a tunnel takes no second CONNECT, and local addresses are named as such', async () => {
+  const blocked = []
+  const p = await startProxy({ allow: ['example.com', '192.168.1.5'], onBlock: (h, port, why) => blocked.push(why) })
+  try {
+    const say = (first, then) => new Promise(resolve => {
+      let b = ''
+      const s = net.connect(p.port, '127.0.0.1', () => s.write(first))
+      s.on('data', d => { b += d; if (then) { s.write(then); then = '' } })
+      s.on('close', () => resolve(b))
+      setTimeout(() => s.destroy(), 5000).unref()
+    })
+    assert.match(await say('GET http://example.com:443/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n'), /^HTTP\/1\.1 403/)
+    assert.match(blocked[0], /only TLS/)
+    assert.match(await connect(p.port, '192.168.1.5:443'), /403/)
+    assert.match(blocked[1], /your own network/)
+    if (process.env.HAZBOX_NO_NET) return
+    const c = 'CONNECT example.com:80 HTTP/1.1\r\nHost: example.com\r\n\r\n'
+    assert.match(await say(c, c), /^HTTP\/1\.1 200[^]*HTTP\/1\.1 400/)
   } finally { p.close() }
 })
