@@ -100,6 +100,18 @@ echo x > "$HOME/box-home-file" && echo wrote-box-home`])
   fs.rmSync(path.join(proj, 'new.txt'), { force: true })
 })
 
+test('blood: ~/.blood toolchains run inside, read-only; the rest of ~/.blood stays hidden', { skip }, () => {
+  const root = path.join(home, '.blood'), tc = path.join(root, 'toolchains/v9.9.9')
+  fs.mkdirSync(tc, { recursive: true })
+  fs.mkdirSync(path.join(root, 'bin'))
+  fs.writeFileSync(path.join(tc, 'blood'), '#!/bin/sh\necho blood-ran\n', { mode: 0o755 })
+  fs.symlinkSync('toolchains/v9.9.9', path.join(root, 'default'))
+  fs.symlinkSync('../default/blood', path.join(root, 'bin/blood'))
+  fs.writeFileSync(path.join(root, 'token'), CANARY)
+  const r = hz(['sh', '-c', `"${root}/bin/blood"; cat "${root}/token" 2>/dev/null || echo hidden; for f in bin/x default/blood; do (echo x >> "${root}/$f") 2>/dev/null && echo WROTE || echo blocked; done`])
+  assert.deepEqual(r.stdout.trim().split('\n'), ['blood-ran', 'hidden', 'blocked', 'blocked'], r.stderr)
+})
+
 test('git: read-only by default, with a hint; status and log work', { skip }, () => {
   const r = hz(['sh', '-c', 'git status --short && git log --oneline | head -1; echo x > f.txt; git add f.txt; echo add=$?'])
   assert.match(r.stdout, /init/, r.stderr)

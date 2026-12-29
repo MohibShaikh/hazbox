@@ -23,7 +23,7 @@ Every row is backed by a test in `test/box.test.mjs`, which plants fake secrets 
 | `.git` | read-only. Code inside can't plant a hook, a `core.fsmonitor` command or a `commondir` redirect, and can't rename or replace `.git`. A git command that tries to write says so and points to `--git-write` |
 | git metadata planted by an earlier run (`core.worktree`, a `.git` file pointing at another repo) | can't widen the next run. hazbox reads the project and its git dirs from disk instead of asking git, and refuses pointers that aren't this project's worktree or submodule |
 | the kernel session keyring, and typing into your terminal (`TIOCSTI`, `TIOCLINUX`) | blocked by a seccomp filter. The names of your keys (`/proc/keys`) are hidden too. The filter exists for x86-64 and arm64; on other CPUs hazbox refuses to run |
-| Node, Python, Rust, Go and other toolchains in your home | read-only, so nothing can replace a CLI you later run outside. uv's credential store isn't mounted |
+| Node, Python, Rust, Go, Blood and other toolchains in your home | read-only, so nothing can replace a CLI you later run outside. uv's credential store isn't mounted |
 | Claude Code | runs inside. Its installed versions are read-only, so nothing in the box can replace the `claude` you run outside. Your real `~/.claude` and `~/.claude.json` stay hidden |
 | your agent instructions and skills | `hazbox claude` gets `~/.claude/CLAUDE.md`, `skills`, `agents` and `commands` read-only, and `hazbox codex` gets `~/.codex/AGENTS.md`, `prompts` and `skills`. Never their logins, settings or MCP config, and other commands get none of it |
 | mounted drives (`/media`, `/mnt`) | hidden |
@@ -43,7 +43,7 @@ Measured with `scripts/compare.sh` on Ubuntu 26.04, kernel 7.0, on 2026-12-29. R
 | | exposed |
 |---|---|
 | no sandbox | 29 |
-| **hazbox** (the version after 1.2.1) | **0** (the network reaches only the allowed sites) |
+| **hazbox 1.3.0** | **0** (the network reaches only the allowed sites) |
 | nono 0.84.0, `run --allow . --read <node>` | 7: secret env vars, ssh-agent, Docker, D-Bus session, D-Bus system bus, localhost services, network |
 | srt 0.0.84 (Anthropic sandbox-runtime), default settings | did not start here, so this says nothing about what it blocks. Ubuntu's AppArmor user-namespace restriction blocks its seccomp helper |
 
@@ -70,6 +70,10 @@ pnpm's store works the same way. Measured once each on the same laptop, installi
 ## Compatibility
 
 I ran install, typecheck, lint, test and build for 9 of my own projects inside the box with `scripts/real-projects.sh`: 4 Vite + React apps, 2 Next.js sites and 3 TypeScript projects, one of them on pnpm. On the latest run (2026-12-01, with pasta networking), 28 of 30 steps passed. The other 2 failed the same way outside the box. One test suite has a test that already fails (6144 pass and 1 fails, in and out of the box), and one project has no ESLint config. No step failed only in the box.
+
+## Blood
+
+hazbox runs the [Blood](https://github.com/anomalyco/blood) you installed in `~/.blood`, read-only. Its packages come from GitHub, which is on the default list. If a project pins a compiler version you don't have, or you want to update, run `blood update` or `blood toolchain` outside the box: inside, `~/.blood` can't change.
 
 ## Coding agents
 

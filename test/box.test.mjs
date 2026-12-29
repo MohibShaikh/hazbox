@@ -985,6 +985,25 @@ test('agent CLIs in ~/.opencode/bin run inside, read-only', { timeout: 180e3, sk
   assert.doesNotMatch(r.stdout, /WROTE/)
 })
 
+test('blood: ~/.blood toolchains run inside, read-only; the rest of ~/.blood stays hidden', { timeout: 180e3, skip }, () => {
+  // As its installer lays it out: bin/blood -> ../default/blood, default -> toolchains/vX.
+  const root = path.join(home, '.blood'), tc = path.join(root, 'toolchains/v9.9.9')
+  fs.mkdirSync(tc, { recursive: true })
+  fs.mkdirSync(path.join(root, 'bin'))
+  fs.writeFileSync(path.join(tc, 'blood'), '#!/bin/sh\necho blood-ran\n', { mode: 0o755 })
+  fs.symlinkSync('toolchains/v9.9.9', path.join(root, 'default'))
+  fs.symlinkSync('../default/blood', path.join(root, 'bin/blood'))
+  fs.writeFileSync(path.join(root, 'token'), CANARY)
+  // A project by its package.blood alone, without git.
+  const app = path.join(home, 'code/blood-app')
+  fs.mkdirSync(app, { recursive: true })
+  fs.writeFileSync(path.join(app, 'package.blood'), '')
+  const r = hz(['sh', '-c', 'blood; cat ~/.blood/token 2>/dev/null || echo hidden; for f in bin/x default/blood toolchains/v9.9.9/blood; do (echo x >> ~/.blood/$f) 2>/dev/null && echo WROTE || echo blocked; done'],
+    app, { PATH: `${root}/bin:${process.env.PATH}` })
+  assert.deepEqual(r.stdout.trim().split('\n'), ['blood-ran', 'hidden', 'blocked', 'blocked', 'blocked'], r.stderr)
+  assert.equal(fs.readFileSync(path.join(tc, 'blood'), 'utf8'), '#!/bin/sh\necho blood-ran\n')
+})
+
 test('a box refuses to start inside a box, and says why', { timeout: 60e3, skip }, () => {
   const r = hz(['true'], proj, { HAZBOX: '1' })
   assert.equal(r.status, 2)

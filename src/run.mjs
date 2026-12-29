@@ -27,6 +27,7 @@ export const ENV_ALLOW = ['USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM
 // CLI you later run outside. Only these dirs, never their parents
 // (~/.cargo also holds credentials.toml).
 export const TOOL_DIRS = ['.opencode/bin', '.local/bin', '.local/share/fnm', '.nvm/versions', '.volta', '.local/share/pnpm', '.bun/bin', '.deno/bin',
+  '.blood/bin', '.blood/default', '.blood/toolchains',
   '.pyenv', '.local/share/uv/python', '.local/share/uv/tools', '.local/share/claude/versions', '.local/share/fastshim', '.cargo/bin', '.rustup', 'go/bin', '.local/go', '.sdkman/candidates']
 // Never treat these as a project: mounting them read-write would hand the
 // box the secrets they hold.
@@ -37,7 +38,7 @@ const SYSTEM_DENY = ['/etc', '/usr', '/bin', '/sbin', '/lib', '/lib32', '/lib64'
   ...(MAC ? ['/System', '/Library', '/Applications', '/private', '/opt', '/cores'] : [])]
 // Temp folders where a project of its own is fine (the folder itself isn't).
 const TEMP_OK = ['/var/tmp', '/private/tmp', '/private/var/tmp', '/private/var/folders']
-const MARKERS = ['package.json', 'Cargo.toml', 'pyproject.toml', 'go.mod', 'deno.json', 'deno.jsonc', 'requirements.txt',
+const MARKERS = ['package.json', 'Cargo.toml', 'pyproject.toml', 'go.mod', 'deno.json', 'deno.jsonc', 'requirements.txt', 'package.blood',
   'Gemfile', 'composer.json', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'CMakeLists.txt', 'Makefile', 'flake.nix']
 
 export class HazboxError extends Error {}

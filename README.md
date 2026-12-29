@@ -20,6 +20,7 @@ sudo apt install bubblewrap passt    # Linux only; dnf and pacman have both too
 hazbox claude                        # log in once inside: your real login stays hidden
 hazbox npm install
 hazbox npm run dev
+hazbox blood test                    # Blood packages from strangers, too
 ```
 
 `hazbox check` prints names only, never contents. On my laptop it found 29 things. Inside the box it finds none.
