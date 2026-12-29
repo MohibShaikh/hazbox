@@ -55,7 +55,7 @@ function freePort() {
   return new Promise(r => { const s = net.createServer().listen(0, () => { const { port } = s.address(); s.close(() => r(port)) }) })
 }
 function listen(p) {
-  return new Promise(r => { const s = net.createServer(c => c.end()).listen(p, () => { servers.push(s); r() }) })
+  return new Promise(r => { const s = net.createServer(c => { c.on('error', () => {}); c.end() }).listen(p, () => { servers.push(s); r() }) })
 }
 function sh(cwd, ...args) { return spawnSync('git', args, { cwd, encoding: 'utf8' }) }
 // The events file of --events-id NAME, removed first.
@@ -284,10 +284,10 @@ test('x: the card reports registry facts, and nothing runs without a yes', { tim
   assert.equal(c.package, 'is-number')
   assert.equal(c.version, '7.0.0')
   assert.equal(c.published, '2018-07-04')
-  assert.ok(c.warnings.some(w => /personal machine/.test(w)))
+  assert.ok(c.warnings.some(w => /no provenance/.test(w)))
   const r = hz(['x', 'is-number@7.0.0'])
   assert.equal(r.status, 2)
-  assert.match(r.stderr, /pass -y/)
+  assert.match(r.stderr, /add -y/)
 })
 
 test('home toolchains: usable and read-only, their secrets stay hidden', { timeout: 180e3, skip }, () => {
@@ -365,7 +365,7 @@ test('pasta, --open-net: the internet works, your localhost and this machine\'s 
   const info = JSON.parse(fs.readFileSync(path.join(home, '.local/share/hazbox/bwrap.json'), 'utf8'))
   assert.ok(pastaOn(), `pasta is installed, so hazbox must use it. It said: ${info.pastaError} (features ${JSON.stringify(info.pastaFeat)})`)
   const port = await freePort()
-  await new Promise(r => { const s = net.createServer(c => c.end()).listen(port, '0.0.0.0', () => { servers.push(s); r() }) })
+  await new Promise(r => { const s = net.createServer(c => { c.on('error', () => {}); c.end() }).listen(port, '0.0.0.0', () => { servers.push(s); r() }) })
   const addrs = Object.values(os.networkInterfaces()).flat().filter(i => i.family === 'IPv4' && !i.internal).map(i => i.address)
   const targets = ['127.0.0.1', ...addrs]
   const probe = `const net=require('net');const out={};let n=${targets.length};for(const h of ${JSON.stringify(targets)}){const s=net.connect(${port},h);const d=v=>{if(h in out)return;s.destroy();out[h]=v;if(!--n)console.log(JSON.stringify(out))};s.on('connect',()=>d('open'));s.on('error',()=>d('closed'));setTimeout(()=>d('closed'),3000)}`
@@ -384,7 +384,7 @@ test('network: only allowed domains, through the proxy; nothing gets around it',
   assert.equal(ok.stdout, '200', ok.stderr)
   const no = code('https://example.com')
   assert.notEqual(no.stdout, '200')
-  assert.match(no.stderr, /blocked a connection to example\.com:443.*--allow example\.com/)
+  assert.match(no.stderr, /blocked a connection to example\.com:443[^]*hazbox --allow example\.com /)
   // Around the proxy: by name, by address, and to a name that resolves here.
   const direct = hz(['sh', '-c', "curl -sS -m 5 --noproxy '*' -o /dev/null https://registry.npmjs.org; echo rc=$?"])
   assert.match(direct.stdout, /rc=[1-9]/)
@@ -853,7 +853,7 @@ test('registry text can\'t move the cursor in hazbox x', { timeout: 30e3 }, asyn
 
 test('check finds every service listening on localhost, not just common ports', { timeout: 180e3, skip }, async () => {
   const port = await freePort()
-  await new Promise(r => { const s = net.createServer(c => c.end()).listen(port, '127.0.0.1', () => { servers.push(s); r() }) })
+  await new Promise(r => { const s = net.createServer(c => { c.on('error', () => {}); c.end() }).listen(port, '127.0.0.1', () => { servers.push(s); r() }) })
   const { execFile } = await import('node:child_process')
   const out = await new Promise(res => execFile(process.execPath, [path.join(proj, '.probe/run-check.mjs')], { cwd: proj, env }, (e, o) => res(o)))
   const item = JSON.parse(out).items.find(i => i.name.startsWith('services listening on localhost'))
@@ -893,8 +893,14 @@ test('a .git swapped for a symlink while the box starts never exposes what it po
   const flip = spawn(process.execPath, ['-e', `
     const fs = require('fs'), g = ${JSON.stringify(path.join(nested, '.git'))}
     const sleep = ms => new Promise(r => setTimeout(r, ms))
-    process.on('SIGTERM', () => { try { fs.unlinkSync(g) } catch {}; try { fs.renameSync(g + '-real', g) } catch {}; process.exit(0) })
-    ;(async () => { for (;;) { try { fs.renameSync(g, g + '-real'); fs.symlinkSync('../../.ssh', g); await sleep(8); fs.unlinkSync(g); fs.renameSync(g + '-real', g); await sleep(12) } catch {} } })()`], { stdio: 'ignore' })
+    process.on('SIGTERM', () => { try { if (fs.existsSync(g + '-real')) { fs.rmSync(g, { recursive: true, force: true }); fs.renameSync(g + '-real', g) } } catch {}; process.exit(0) })
+    ;(async () => { for (;;) { try { fs.renameSync(g, g + '-real'); fs.symlinkSync('../../.ssh', g); await sleep(8); fs.unlinkSync(g); fs.renameSync(g + '-real', g); await sleep(12) } catch {
+      // A box starting right now can leave an empty .git where the real one
+      // goes. Put the real one back, and always pause: without a pause this
+      // loop would never see SIGTERM.
+      try { if (fs.existsSync(g + '-real')) { fs.rmSync(g, { recursive: true, force: true }); fs.renameSync(g + '-real', g) } } catch {}
+      await sleep(5)
+    } } })()`], { stdio: 'ignore' })
   let leaks = 0
   try {
     for (let i = 0; i < 40; i++) if (run(['--offline', 'sh', '-c', 'cat ~/.ssh/id_canary 2>/dev/null']).stdout.includes(CANARY)) leaks++
@@ -967,7 +973,7 @@ test('check inside says what the network is: limited by default, open with --ope
 })
 
 test('--offline --localhost: only that port, no internet', { timeout: 180e3, skip: skip || (!hasPastaBin ? 'needs pasta (passt)' : false) }, async () => {
-  const s = await new Promise(r => { const x = net.createServer(c => c.end('pong')).listen(0, '127.0.0.1', () => { servers.push(x); r(x) }) })
+  const s = await new Promise(r => { const x = net.createServer(c => { c.on('error', () => {}); c.end('pong') }).listen(0, '127.0.0.1', () => { servers.push(x); r(x) }) })
   const port = s.address().port
   // Connect only: hz() blocks this process, so the server here can't answer.
   const probe = (h, p) => `const s=require('net').connect(${p},'${h}');s.on('connect',()=>{console.log('OPEN');process.exit()});s.on('error',e=>{console.log('closed',e.code);process.exit()});setTimeout(()=>{console.log('timeout');process.exit()},4000)`
@@ -1002,6 +1008,31 @@ test('blood: ~/.blood toolchains run inside, read-only; the rest of ~/.blood sta
     app, { PATH: `${root}/bin:${process.env.PATH}` })
   assert.deepEqual(r.stdout.trim().split('\n'), ['blood-ran', 'hidden', 'blocked', 'blocked', 'blocked'], r.stderr)
   assert.equal(fs.readFileSync(path.join(tc, 'blood'), 'utf8'), '#!/bin/sh\necho blood-ran\n')
+})
+
+test('prune --all keeps the state of a box that is running, with no package cache too', { timeout: 60e3, skip }, async () => {
+  const h = path.join(tmp, 'prunehome'), app = path.join(h, 'app'), e = { ...env, HOME: h }
+  fs.mkdirSync(app, { recursive: true })
+  fs.writeFileSync(path.join(app, 'package.json'), '{}')
+  const b = spawn(process.execPath, [BIN, '--offline', 'sh', '-c', 'echo up; sleep 20'], { cwd: app, env: e, stdio: ['ignore', 'pipe', 'ignore'] })
+  await new Promise(r => b.stdout.once('data', r))
+  const prune = () => spawnSync(process.execPath, [BIN, 'prune', '--all'], { env: e, encoding: 'utf8' }).stdout
+  try { assert.match(prune(), /Freed 0 MB from 0 projects\. Kept 1 with a box running/) } finally { b.kill('SIGTERM'); await new Promise(r => b.on('exit', r)) }
+  assert.match(prune(), /from 1 project\./)
+})
+
+test('a missing command says so: a typo of hazbox\'s own, or a program the box hides', { timeout: 60e3, skip }, () => {
+  const typo = hz(['chekc'])
+  assert.equal(typo.status, 127)
+  assert.match(typo.stderr, /no command called chekc in the box[^]*Did you mean: hazbox check/)
+  const bin = path.join(home, 'my-bin')
+  fs.mkdirSync(bin, { recursive: true })
+  fs.writeFileSync(path.join(bin, 'mine'), '#!/bin/sh\n', { mode: 0o755 })
+  const hidden = hz(['mine'], proj, { PATH: `${bin}:${process.env.PATH}` })
+  assert.equal(hidden.status, 127)
+  assert.match(hidden.stderr, /installed at .*my-bin\/mine, which the box hides/)
+  // A command's own 127 gets no advice.
+  assert.equal(hz(['sh', '-c', 'exit 127']).stderr, '')
 })
 
 test('a box refuses to start inside a box, and says why', { timeout: 60e3, skip }, () => {

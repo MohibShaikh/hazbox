@@ -1,37 +1,57 @@
 # hazbox
 
-Your packages and agents see the project. Nothing else.
+**Run code without giving it your keys.**
 
-Coding agents, `npx something`, a cloned repo's tests and every package you import run code from strangers with your full permissions. That code can read your SSH keys, your npm, GitHub and cloud tokens and your AI tool logins, and it can talk to Docker, which is root. hazbox runs the command in a box where only the project is there.
-
-npm 12 stopped running dependencies' install scripts by default. That closes one door. The same package still runs when your app, your tests or your dev server imports it.
+Put `hazbox` in front of a command and it sees your project and nothing else. No SSH keys, no tokens, no browser logins, no Docker. Works for coding agents, `npm install`, dev servers and any repo you just cloned.
 
 ![An app imports a package with no install script, and the package grabs an SSH key, an npm token, AWS and GitHub logins and a token in the environment. The same app under hazbox gives it nothing.](https://raw.githubusercontent.com/MohibShaikh/hazbox/main/demo/demo.gif)
 
-The secrets in the demo are fake and the demo package sends nothing. `demo/record.sh` rebuilds it.
+<sub>The secrets are fake and the package sends nothing. `demo/record.sh` rebuilds it.</sub>
 
-## Try it
+## See what's exposed on your machine
 
 ```sh
-npx hazbox check                     # what can code running here reach? (Linux, macOS)
-
-npm i -g hazbox                      # Node 18.17+
-sudo apt install bubblewrap passt    # Linux only; dnf and pacman have both too
-hazbox claude                        # log in once inside: your real login stays hidden
-hazbox npm install
-hazbox npm run dev
-hazbox blood test                    # Blood packages from strangers, too
+npx hazbox check
 ```
 
-`hazbox check` prints names only, never contents. On my laptop it found 29 things. Inside the box it finds none.
+![hazbox check lists what code can reach outside the box, grouped by kind. The same check inside the box finds nothing.](https://raw.githubusercontent.com/MohibShaikh/hazbox/main/demo/check.png)
 
-To have your coding agent use hazbox on its own, give it [`skills/hazbox/SKILL.md`](skills/hazbox/SKILL.md): copy the folder into `~/.claude/skills/` for Claude Code or `~/.codex/skills/` for Codex. It tells the agent which commands to box, what to do when a site is blocked, and what never to work around.
+It prints names, never contents, and sends nothing. The picture is a demo home. My real laptop had 29 things exposed, and 0 in the box.
+
+## Install
+
+```sh
+npm i -g hazbox                      # Node 18.17 or newer
+sudo apt install bubblewrap passt    # Linux only; dnf and pacman have both too
+```
+
+Then use it:
+
+```sh
+hazbox claude             # or codex; log in once inside
+hazbox npm install
+hazbox npm run dev        # still opens in your browser
+hazbox x create-vite      # npx, but shows who published it first
+hazbox cargo test         # Rust, Go, Python and Blood work too
+```
+
+If a command needs a site that isn't allowed, hazbox blocks it, says which one, and prints the command to run instead.
+
+## Why
+
+Every package you import runs with your full permissions. It can read your SSH keys, your npm, GitHub and cloud tokens and your AI tool logins, and it can talk to Docker, which is root. npm 12 stopped running dependencies' install scripts by default, which closes one door. The same package still runs when your app, your tests or your dev server imports it.
+
+hazbox keeps your keys, tokens and other projects out of reach of the code you run. It's an extra layer, not a VM: code in the box can still change your project and use the sites you allow. If you need full isolation, use a VM. Found a way out? [Tell me](https://github.com/MohibShaikh/hazbox/blob/main/SECURITY.md).
+
+## Let your agent use it
+
+Copy [`skills/hazbox`](https://github.com/MohibShaikh/hazbox/tree/main/skills/hazbox) into `~/.claude/skills/` for Claude Code or `~/.codex/skills/` for Codex. It tells the agent which commands to box, what to do when a site is blocked, and what never to work around.
 
 ## What the box blocks
 
 - **Your home.** SSH keys, npm, GitHub and cloud tokens, Claude and Codex logins, browser profiles. The box gets an empty home of its own for each project.
 - **Daemon sockets.** ssh-agent, Docker, D-Bus and every other socket under `/run` and `/tmp`.
-- **The internet, except package registries, git hosts and the Anthropic and OpenAI APIs.** Anything else is blocked and named, with the flag that allows it: `--allow api.stripe.com`, or `--open-net` for everything. This stops ordinary uploads, not a determined attacker. See the limits.
+- **The internet, except package registries, git hosts and the Anthropic and OpenAI APIs.** Anything else is blocked and named, with the flag that allows it: `--allow api.stripe.com`, or `--open-net` for everything. This stops ordinary uploads, but it isn't airtight. See the limits.
 - **Your localhost and Docker networks** (with passt installed on Linux). `--localhost 5432` lets one port through.
 - **Secret env vars, other processes and your other projects.**
 - **`.git` hooks and config.** `.git` is read-only; `--git-write` allows commits and keeps hooks and config read-only.

@@ -231,3 +231,24 @@ test('a tunnel to an allowed site reaches that site only', { timeout: 60e3, skip
     assert.match(reply, /Example Domain/)
   } finally { p.close() }
 })
+
+test('port 443 takes no plain http, a tunnel takes no second CONNECT, and local addresses are named as such', async () => {
+  const blocked = []
+  const p = await startProxy({ allow: ['example.com', '192.168.1.5'], onBlock: (h, port, why) => blocked.push(why) })
+  try {
+    const say = (first, then) => new Promise(resolve => {
+      let b = ''
+      const s = net.connect(p.port, '127.0.0.1', () => s.write(first))
+      s.on('data', d => { b += d; if (then) { s.write(then); then = '' } })
+      s.on('close', () => resolve(b))
+      setTimeout(() => s.destroy(), 5000).unref()
+    })
+    assert.match(await say('GET http://example.com:443/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n'), /^HTTP\/1\.1 403/)
+    assert.match(blocked[0], /only TLS/)
+    assert.match(await connect(p.port, '192.168.1.5:443'), /403/)
+    assert.match(blocked[1], /your own network/)
+    if (process.env.HAZBOX_NO_NET) return
+    const c = 'CONNECT example.com:80 HTTP/1.1\r\nHost: example.com\r\n\r\n'
+    assert.match(await say(c, c), /^HTTP\/1\.1 200[^]*HTTP\/1\.1 400/)
+  } finally { p.close() }
+})

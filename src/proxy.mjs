@@ -6,6 +6,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import net from 'node:net'
 import path from 'node:path'
+import { quote, bold, cyan, dim, red } from './ui.mjs'
 
 // Allowed by default: where packages, code and agent replies come from. A
 // leading dot also allows every subdomain.
@@ -176,8 +177,9 @@ function httpProxy(http, { allow, onBlock }) {
     sock.end(`HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nhazbox: ${why}\n`)
   }
   const check = (host, port) => {
-    if (!host || !allowed(host, allow)) return `${host} is not on the allowed list`
-    if (!PORTS.has(port)) return `only ports 80 and 443 are allowed (asked for ${port})`
+    if (!PORTS.has(port)) return 'only ports 80 and 443 are allowed'
+    if (net.isIP(host) ? localAddress(host) : /(^|\.)localhost\.?$/i.test(host)) return "it's on this machine or your own network, not a public address"
+    if (!host || !allowed(host, allow)) return `it's not on the allowed list`
     return ''
   }
   const server = http.createServer(async (req, res) => {
@@ -187,7 +189,7 @@ function httpProxy(http, { allow, onBlock }) {
     const t = tunnels.get(req.socket)
     try { u = new URL(t && req.url.startsWith('/') ? `http://${t}${req.url}` : req.url) } catch { res.writeHead(400).end(); return }
     const port = +(u.port || 80)
-    const why = u.protocol !== 'http:' ? 'only http and https are allowed' : check(u.hostname, port)
+    const why = u.protocol !== 'http:' ? 'only http and https are allowed' : port === 443 ? 'only TLS is allowed on port 443' : check(u.hostname.replace(/^\[|\]$/g, ''), port)
     if (why) { onBlock(u.hostname, port, why); res.writeHead(403, { 'Content-Type': 'text/plain' }).end(`hazbox: ${why}\n`); return }
     let ip
     try { ip = await resolve(u.hostname) } catch {}
@@ -206,8 +208,10 @@ function httpProxy(http, { allow, onBlock }) {
     // site to report (and nothing to paste into a suggested command).
     if (!m || !(net.isIP(m[1]) || HOSTNAME.test(m[1]))) { sock.end('HTTP/1.1 400 Bad Request\r\n\r\n'); return }
     const host = m[1], port = +m[2]
+    // A tunnel inside a tunnel: nothing real does that.
+    if (tunnels.has(sock)) { sock.end('HTTP/1.1 400 Bad Request\r\n\r\n'); return }
     const why = check(host, port)
-    if (why) return deny(sock, host ?? req.url, port, why)
+    if (why) return deny(sock, host, port, why)
     let ip
     try { ip = await resolve(host) } catch {}
     if (!ip) return deny(sock, host, port, `${host} doesn't resolve to a public address`)
@@ -289,7 +293,11 @@ export function blockReporter(emit = () => {}, allowOnly = false) {
     if (seen.size >= 50) { if (seen.size === 50) { seen.add(''); process.stderr.write('hazbox: blocked more than 50 sites; not listing more.\n'); emit({ event: 'blocked', more: true }) } return }
     seen.add(key)
     emit({ event: 'blocked', host, port, reason: why })
-    const hint = !why.includes('allowed list') ? '' : allowOnly ? ` To allow it, add it to the --allow-only list.` : ` To allow it: hazbox --allow ${host} <command>, or add it to ~/.config/hazbox/allow.`
-    process.stderr.write(`hazbox: blocked a connection to ${host}:${port}: ${why}.${hint}\n`)
+    // The same command again, with the site allowed, ready to paste.
+    const again = `hazbox --allow ${host} ${process.argv.slice(process.argv[2] === 'run' ? 3 : 2).map(quote).join(' ')}`
+    const err = process.stderr
+    const hint = !why.includes('allowed list') || !validDomain(host) ? '' : allowOnly ? `\n  Allow it: add it to the --allow-only list.`
+      : `\n  Allow it once:   ${cyan(again.length < 200 ? again : `hazbox --allow ${host} <command>`, err)}\n  Allow it always: ${dim('add it to ~/.config/hazbox/allow', err)}`
+    err.write(`${red('hazbox:', err)} blocked a connection to ${bold(`${host}:${port}`, err)}: ${why}.${hint}\n`)
   }
 }

@@ -160,7 +160,7 @@ Where it's weaker than Linux:
 - **With `--open-net`, a server on your machine that listens on all interfaces is reachable** through your machine's network address. macOS can block only localhost by address; on Linux, pasta blocks every address of the machine.
 - **A process in the box that starts a session of its own survives hazbox.** It stays inside the sandbox, but a server it started keeps serving the project's files until you stop it.
 - **Programs that open `/dev/tty`**, such as ssh or gpg asking for a passphrase, can't in the box.
-- **The box doesn't read your npm cache.** Its npm cache starts empty in each project's box home, so the first install there downloads everything. pnpm's store under `~/Library/pnpm` is readable, as on Linux.
+- **The box doesn't use your npm cache or pnpm store.** Both start empty in each project's box home, so the first install there downloads everything.
 - **Agents don't get your instructions and skills** (`~/.claude/CLAUDE.md` and the rest); Linux mounts them read-only. Logging an agent in inside the box is untested on macOS.
 - **Apple has marked `sandbox-exec` deprecated** for years. It still ships in current macOS and the tests run on every change, but Apple could change it.
 

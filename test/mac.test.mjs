@@ -156,7 +156,7 @@ test('network: only allowed domains, through the proxy; nothing gets around it; 
   assert.equal(ok.stdout, '200', ok.stderr)
   const no = code('https://example.com')
   assert.notEqual(no.stdout, '200')
-  assert.match(no.stderr, /blocked a connection to example\.com:443.*--allow example\.com/)
+  assert.match(no.stderr, /blocked a connection to example\.com:443[^]*hazbox --allow example\.com /)
   const direct = hz(['sh', '-c', "curl -sS -m 5 --noproxy '*' -o /dev/null https://registry.npmjs.org; echo rc=$?"])
   assert.match(direct.stdout, /rc=[1-9]/)
   assert.match(nodeIn(connectJs({ port: 443, host: '1.1.1.1' })).stdout, /BLOCKED/)
@@ -199,6 +199,32 @@ test('processes outside the box cannot be signalled', { skip }, () => {
   victim.kill()
   assert.match(r.stdout, /kill=[1-9]/)
   assert.equal(alive, true)
+})
+
+test('a missing command says so, and suggests the hazbox command you meant', { skip }, () => {
+  const r = hz(['chekc'])
+  assert.equal(r.status, 127)
+  assert.match(r.stderr, /no command called chekc in the box[^]*Did you mean: hazbox check/)
+})
+
+test('--git-write refuses hooks or config that link elsewhere', { skip }, () => {
+  const p = path.join(home, 'code/linked')
+  fs.mkdirSync(path.join(p, 'elsewhere'), { recursive: true })
+  sh(p, 'init', '-q')
+  fs.rmSync(path.join(p, '.git/hooks'), { recursive: true, force: true })
+  fs.symlinkSync('../elsewhere', path.join(p, '.git/hooks'))
+  const r = spawnSync(process.execPath, [BIN, '--git-write', 'sh', '-c', 'echo x > .git/hooks/post-checkout'], { cwd: p, env, encoding: 'utf8', timeout: 60000 })
+  assert.equal(r.status, 2, r.stderr)
+  assert.equal(fs.existsSync(path.join(p, 'elsewhere/post-checkout')), false)
+})
+
+test('prune --all keeps the state of a box that is running', { skip }, async () => {
+  const b = spawn(process.execPath, [BIN, 'sleep', '6'], { cwd: proj, env, stdio: 'ignore' })
+  await new Promise(r => setTimeout(r, 2000))
+  const r = spawnSync(process.execPath, [BIN, 'prune', '--all', '--dry-run'], { env, encoding: 'utf8' })
+  b.kill('SIGTERM')
+  await new Promise(r => b.on('exit', r))
+  assert.doesNotMatch(r.stdout, /code\/proj$/m)
 })
 
 test('exit codes pass through', { skip }, () => {

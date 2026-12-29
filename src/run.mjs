@@ -14,6 +14,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { seccompFilter } from './seccomp.mjs'
 import { allowList, startProxy, proxyEnv, blockReporter } from './proxy.mjs'
 import { openEvents, eventWriter } from './events.mjs'
+import { nearest } from './ui.mjs'
 
 // Agents' own instructions and skills, mounted read-only when the command
 // is that agent, so it behaves as it does outside. Never their logins,
@@ -140,7 +141,7 @@ export function findProject(cwd, HOME, here = false) {
       throw new HazboxError(`refusing to expose ${project}: it is ${d === project ? '' : 'inside '}a git dir, whose hooks and config git runs outside the box. Run from the project folder instead.`)
   }
   if (!project) {
-    throw new HazboxError(`${cwd} doesn't look like a project (no git repo or project file such as package.json). Run from a project, or pass --here to use this folder.`)
+    throw new HazboxError(`${cwd} doesn't look like a project (no git repo or project file such as package.json). Nothing was run.\n\n  ${holds(cwd, home) ? 'Go to a project folder first:  cd my-project' : 'If this is the right folder, add --here:  hazbox --here <command>'}`)
   }
   // A short list of folders that are never a project, against accidents.
   // Running hazbox in a folder is what picks it; anything a folder holds,
@@ -423,7 +424,7 @@ function gitMounts(project, gitWrite, pin) {
   return m
 }
 // A real file or folder at p, not a symlink, and not reached through one.
-function plain(p, kind) {
+export function plain(p, kind) {
   const st = fs.lstatSync(p)
   const ok = kind === 'dir' ? st.isDirectory() : st.isFile()
   if (!ok || real(p) !== path.resolve(p)) throw new HazboxError(`${p} should be a plain ${kind === 'dir' ? 'folder' : 'file'} but isn't (a symlink?). Something in the project may have planted it; check it, then rerun.`)
@@ -479,6 +480,13 @@ export function findBin(name, dirs = ['/usr/bin', '/usr/local/bin', '/bin']) {
   return null
 }
 const findBwrap = () => findBin('bwrap')
+// The command that installs what hazbox needs, for this Linux.
+export function installHint() {
+  if (findBin('pacman')) return 'sudo pacman -S bubblewrap passt'
+  if (findBin('dnf')) return 'sudo dnf install bubblewrap passt'
+  if (findBin('zypper')) return 'sudo zypper install bubblewrap passt'
+  return 'sudo apt install bubblewrap passt'
+}
 
 // The box's own network, from pasta (the passt package): the internet works,
 // but nothing listening on your localhost is reachable, abstract unix
@@ -546,7 +554,7 @@ export async function run(cmd, opts = {}) {
   if (MAC) return (await import('./mac.mjs')).runMac(cmd, opts)
   if (process.platform !== 'linux') throw new HazboxError(`hazbox run supports Linux and macOS; this is ${process.platform}. Nothing was run.`)
   const bwrap = findBwrap()
-  if (!bwrap) throw new HazboxError('bubblewrap is not installed. Install it with your package manager, e.g.\n  sudo apt install bubblewrap   # Debian/Ubuntu\n  sudo dnf install bubblewrap   # Fedora\n  sudo pacman -S bubblewrap     # Arch\nNothing was run.')
+  if (!bwrap) throw new HazboxError(`bubblewrap is not installed, and hazbox builds the box with it. Nothing was run.\n\n  Install it, then run the same command again:\n    ${installHint()}`)
   const info = bwrapInfo(bwrap)
   const { overlay } = info
   // pasta also for --offline --localhost: a network with no routes, only
@@ -647,7 +655,9 @@ export async function run(cmd, opts = {}) {
 [ "$(IFS='${'\x01'}'; set -f; exec "$1" -L -c %d:%i -- $4 2>/dev/null)" = "$5" ] || {
   echo "hazbox: the project or its .git changed while the box was starting, so nothing was run." >&2; exit 125
 }
-shift 5; exec "$@"`, 'sh', statBin, awk, pins.map(p => p.mount).join('\n'), pins.map(p => p.path).join('\x01'), pins.map(p => p.id).join('\n'), ...cmd]
+shift 5
+case "$1" in */*) [ -e "$1" ] || { echo "hazbox: there's no file $1 in the box." >&2; exit 127; } ;; *) command -v -- "$1" >/dev/null || { echo "hazbox: there's no command called $1 in the box." >&2; exit 127; } ;; esac
+exec "$@"`, 'sh', statBin, awk, pins.map(p => p.mount).join('\n'), pins.map(p => p.path).join('\x01'), pins.map(p => p.id).join('\n'), ...cmd]
     let file = bwrap, argv = [...args, '--', ...inner], watchFd = null
     if (pasta) {
       // A shell in pasta's namespace (its pid 1) routes this machine's
@@ -688,6 +698,7 @@ ${lock}
       reg.release()
       fs.rmSync(seccompFile, { force: true })
       if (watch) { try { fs.closeSync(watchFd) } catch {} fs.rmSync(watch, { force: true }) }
+      if (code === 127) missingHint(cmd, boxEnv.PATH)
       resolve(code)
     }
     // Ctrl-C reaches the child through the terminal; don't die before it does.
@@ -724,6 +735,19 @@ ${lock}
   })
 }
 
+// After "no such command": a mistyped hazbox command, or a program that is
+// installed where the box can't see it.
+export function missingHint(cmd, boxPath) {
+  const name = cmd[0]
+  if (name.includes('/')) return
+  const inBox = new Set(boxPath.split(':'))
+  if ([...inBox].some(d => exists(path.join(d, name)))) return
+  const own = nearest(name, ['check', 'prune', 'help'])
+  if (own) return console.error(`  Did you mean: hazbox ${own}`)
+  const outside = (process.env.PATH ?? '').split(':').find(d => path.isAbsolute(d) && !inBox.has(d) && exists(path.join(d, name)))
+  if (outside) console.error(`  It's installed at ${path.join(outside, name)}, which the box hides.`)
+}
+
 function childrenOf(pid) {
   try { return fs.readdirSync(`/proc/${pid}/task`).flatMap(t => readTrim(`/proc/${pid}/task/${t}/children`).split(/\s+/).filter(Boolean).map(Number)) } catch { return [] }
 }
@@ -736,9 +760,20 @@ function childrenOf(pid) {
 // at, such as your real ~/.ssh. So a box doesn't start while a box for a
 // folder containing its project (or, with --git-write there, its git dirs)
 // is running.
-function register(project, gitWrite) {
+// When a process started, so a reused pid isn't taken for an old run.
+const started = pid => MAC ? spawnSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8' }).stdout?.trim() ?? ''
+  : readTrim(`/proc/${pid}/stat`).split(') ').pop()?.split(' ')[19] ?? ''
+// The projects that have a box running now.
+export function liveProjects() {
+  const dir = path.join(dataDir(), 'running')
+  const live = new Set()
+  for (const f of exists(dir) ? fs.readdirSync(dir) : []) {
+    try { const r = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')); if (r.started && started(+f) === r.started) live.add(r.project) } catch {}
+  }
+  return live
+}
+export function register(project, gitWrite) {
   const dir = ownDir(path.join(dataDir(), 'running'))
-  const started = pid => readTrim(`/proc/${pid}/stat`).split(') ').pop()?.split(' ')[19] ?? ''
   const me = path.join(dir, String(process.pid))
   const dirs = (() => { try { return gitDirs(project)?.dirs ?? [] } catch { return [] } })()
   fs.writeFileSync(me, JSON.stringify({ project, gitWrite: !!gitWrite, started: started(process.pid) }))

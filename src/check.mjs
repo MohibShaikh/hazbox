@@ -5,6 +5,7 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
+import { bold, dim, red, green, yellow, cyan, list, count, mascot, nearest } from './ui.mjs'
 
 const HOME = os.homedir()
 const LINUX = process.platform === 'linux'
@@ -191,7 +192,7 @@ export async function check() {
   const envNames = Object.keys(process.env).filter(isSecretName)
   add('env', 'secret-looking env vars', envNames.length > 0, envNames.join(', '))
   const procs = otherProcessSecrets()
-  add('env', 'other processes\' env vars', procs > 0, procs ? `${procs} processes with secret-looking vars` : '')
+  add('env', 'other processes\' env vars', procs > 0, procs ? `${count(procs, 'process', 'processes')} with secret-looking vars` : '')
 
   // Every probe starts at once and is read back in order; the slow ones are
   // the timeouts, and those now overlap instead of adding up.
@@ -257,7 +258,7 @@ export async function check() {
   // Run from your home itself (or above it), everything in it is in reach.
   if (root === HOME || HOME.startsWith(root + path.sep) || root === '/') where = HOME
   try { if (!parentIsBoxHome) siblings = fs.readdirSync(where).filter(n => where === HOME && root === HOME ? true : n !== path.basename(root)).length } catch {}
-  add('reach', 'other projects next to this one', siblings > 0, siblings ? `${siblings} entries in ${where}` : '')
+  add('reach', 'other projects next to this one', siblings > 0, siblings ? `${count(siblings, 'entry', 'entries')} in ${where.startsWith(HOME) ? `~${where.slice(HOME.length)}` : where}` : '')
 
   // Host git runs what the git dir says: hooks, config commands, or a whole
   // other git dir through `commondir`. Writable git dir = code runs outside.
@@ -286,28 +287,86 @@ export async function check() {
   return { platform: process.platform, sandboxed: sandboxedHome, items, exposed: items.filter(i => i.exposed).length }
 }
 
+const USAGE = `Usage: hazbox check [--verbose] [--json]
+
+Lists what code you run here can reach: keys, logins, tokens, Docker, other
+projects. It prints names only, never contents, and sends nothing.
+
+  --verbose  one line per item, with where it is
+  --json     for scripts
+
+Exits 1 if anything is exposed, 0 if nothing is.
+`
+
+// The kinds of thing people think in, for the short view.
+const KINDS = [
+  ['Logins', i => i.group === 'files' && !/profile|session|cookies|history/i.test(i.name)],
+  ['Browsers, chat', i => /profile|session$|cookies/i.test(i.name) && i.group === 'files'],
+  ['Tokens', i => i.group === 'env'],
+  ['System', i => i.group === 'sockets'],
+  ['Files', i => i.group === 'reach' || /history/.test(i.name)],
+  ['Internet', i => i.group === 'network'],
+]
+// One or two words each; --verbose has the full names.
+const SHORT = [[/^secret-looking env/, 'your environment'], [/^other processes/, 'other programs'], [/^Docker \(root/, 'Docker (root)'], [/^D-Bus/, 'D-Bus'],
+  [/^any other daemon/, 'system services'], [/^X11/, 'screen and keyboard'], [/^services listening/, 'localhost'], [/^other projects/, 'other projects'],
+  [/^git dir/, 'git hooks'], [/^write to your home/, 'your home folder'], [/^outbound internet/, 'can send data anywhere'], [/^Google Cloud/, 'Google Cloud'], [/^SSH private/, 'SSH keys'], [/^macOS keychains/, 'keychain'], [/^system keyring/, 'keyring']]
+const short = n => SHORT.find(([re]) => re.test(n))?.[1]
+  ?? n.replace(/ \(.*\)$/, '').replace(/ (CLI login|Code login|Code config|registry logins|logins?|credentials|config|token|keys|profile|session|cookies)$/, '')
+
+const like = a => { const o = nearest(a, ['--json', '--verbose', '--help']); return o ? ` Did you mean ${o}?` : '' }
+
 export async function main(args) {
+  const bad = args.find(a => !['--json', '--verbose', '-v', '-h', '--help'].includes(a))
+  if (bad) { console.error(`${red('hazbox:', process.stderr)} check has no option ${bad}.${like(bad)} All options: hazbox check --help`); return 2 }
+  if (args.includes('-h') || args.includes('--help')) { process.stdout.write(USAGE); return 0 }
+  const live = process.stdout.isTTY && !args.includes('--json')
+  if (live) process.stdout.write(dim('\n  Looking around...'))
   const r = await check()
+  if (live) process.stdout.write('\r\x1b[2K\x1b[1A')
   if (args.includes('--json')) { console.log(JSON.stringify(r, null, 2)); return r.exposed ? 1 : 0 }
-  const color = process.stdout.isTTY && !process.env.NO_COLOR
-  const red = s => color ? `\x1b[31m${s}\x1b[0m` : s
-  const green = s => color ? `\x1b[32m${s}\x1b[0m` : s
-  console.log(`\nhazbox check: what code running here can reach${r.sandboxed ? ' (inside hazbox)' : ''}\n`)
-  for (const i of r.items) {
-    if (!i.exposed && i.group === 'files') continue
-    const mark = i.exposed ? red('EXPOSED') : i.limited ? 'limited' : green('blocked')
-    console.log(`  ${mark}  ${i.name}${i.exposed && i.detail ? `  (${i.detail})` : ''}`)
+  const net = r.items.find(i => i.group === 'network')
+  const exposed = r.items.filter(i => i.exposed)
+  console.log()
+  if (r.exposed) console.log(mascot('worried', ['', `${bold('Code you run here can reach')} ${red(count(r.exposed, 'thing'))}${r.sandboxed ? ', even in the box' : ''}.`]))
+  else console.log(mascot('happy', ['', bold('Nothing to steal in here.'), 'Your keys, logins and other projects are hidden.']))
+
+  if (args.includes('--verbose') || args.includes('-v')) {
+    for (const i of r.items) {
+      if (!i.exposed && i.group === 'files') continue
+      const mark = i.exposed ? red('exposed') : i.limited ? yellow('limited') : green('hidden ')
+      const name = i.name.replace(/ \((?!root on).*\)$/, '')
+      console.log(`  ${mark}  ${i.exposed && i.detail ? `${short(i.name).padEnd(20)} ${list(i.detail.split(', '), 32)}` : name}`)
+    }
+    const files = r.items.filter(i => i.group === 'files' && !i.exposed).length
+    console.log(`  ${green('hidden ')}  ${count(files, 'other place')} secrets are often kept\n`)
+  } else if (r.exposed) {
+    for (const [title, is] of KINDS) {
+      const hit = exposed.filter(is)
+      if (hit.length) console.log(`  ${red('✗')} ${title.padEnd(15)} ${list([...new Set(hit.map(i => short(i.name)))], 20)}`)
+    }
+    console.log()
   }
-  const files = r.items.filter(i => i.group === 'files')
-  const hiddenFiles = files.filter(i => !i.exposed).length
-  console.log(`  ${green('blocked')}  ${hiddenFiles} other secret locations (not readable or not present)`)
-  console.log(`\n  ${r.exposed} exposed.`)
-  if (r.exposed && !r.sandboxed) console.log(`  Run your commands as \`hazbox <command>\` to hide all of this.${LINUX || MAC ? '' : ' (Linux and macOS only.)'}`)
-  console.log('  Nothing was sent anywhere; the network test only opens a connection to example.com and 1.1.1.1.\n')
+  if (net?.limited) console.log(`  Internet: allowed sites only. ${dim('They can still carry data out.')}\n`)
+  if (r.exposed && !r.sandboxed) await nextStep()
+  if (r.exposed && !args.includes('--verbose') && !args.includes('-v')) console.log(dim('  Names only, nothing sent. Details: hazbox check --verbose') + '\n')
   // Whether `hazbox <command>` can keep the box off your localhost here.
-  if (LINUX && !r.sandboxed) {
+  if (LINUX && !r.sandboxed && fs.existsSync('/usr/bin/bwrap')) {
     const advice = (await import('./run.mjs')).networkAdvice()
     if (advice) console.log(`  Note for hazbox runs: ${advice}\n`)
   }
   return r.exposed ? 1 : 0
+}
+
+// One thing to do next, for this machine as it is.
+async function nextStep() {
+  if (!LINUX && !MAC) { console.log('  hazbox can hide all of this on Linux and macOS, not on this system yet.\n'); return }
+  const { findBin, installHint } = await import('./run.mjs')
+  const steps = []
+  if (LINUX && !findBin('bwrap')) steps.push(installHint())
+  // Through npx, hazbox isn't installed yet.
+  if (/[\\/]_npx[\\/]/.test(import.meta.url)) steps.push('npm i -g hazbox')
+  steps.push('hazbox npm test')
+  console.log(`  ${bold('Hide it all:')}  ${steps.map(s => cyan(s)).join(`\n${' '.repeat(16)}`)}`)
+  console.log()
 }
