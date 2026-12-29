@@ -1032,7 +1032,8 @@ test('a missing command says so: a typo of hazbox\'s own, or a program the box h
   assert.equal(hidden.status, 127)
   assert.match(hidden.stderr, /installed at .*my-bin\/mine, which the box hides/)
   // A command's own 127 gets no advice.
-  assert.equal(hz(['sh', '-c', 'exit 127']).stderr, '')
+  // (Without passt, a note about the network is fine.)
+  assert.doesNotMatch(hz(['sh', '-c', 'exit 127']).stderr, /no command|Did you mean|the box hides/)
 })
 
 test('a box refuses to start inside a box, and says why', { timeout: 60e3, skip }, () => {
